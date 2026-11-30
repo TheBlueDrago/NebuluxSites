@@ -73,7 +73,7 @@ assert(st === 400 && /how you want to pay/.test(r.error) && crow().status === "a
 db.raw.prepare("UPDATE orders SET first_off = 0 WHERE id = ?").run(cid);
 [st, r] = await call("/api/orders", null, { token: "bo-token" });
 const pl = r.orders[0].plans;
-assert(pl && pl.onetime.total === 1450 && pl.weeks3.total === 1475 && pl.weeks5.total === 1500 && pl.weeks5.weekly === 300, "their account shows the three ways to pay: one time, 3 weeks (+$25 at most), 5 weeks (+$50 at most)");
+assert(pl && pl.onetime.total === 1450 && pl.weeks3.total === 1475 && pl.weeks5.total === 1500 && pl.weeks5.weekly === 299 && 5 + pl.weeks5.pays.reduce((a, b) => a + b, 0) === pl.weeks5.total, "their account shows the three ways to pay: one time, 3 weeks (+$25 at most), 5 weeks (+$50 at most)");
 [st, r] = await call("/api/order/approve", { id: cid, accept: true, plan: "weeks5" }, { token: "bo-token" });
 assert(st === 200 && crow().status === "awaiting deposit" && crow().price === 1500 && db.raw.prepare("SELECT plan FROM orders WHERE id = ?").get(cid).plan === "weeks5", "the customer picks 5 weeks and accepts: the price becomes $1500");
 [st, r] = await call("/api/billing?id=" + cid, null, { token: "bo-token" });
@@ -82,7 +82,7 @@ assert(mails.some((m) => m.to.includes("owner@known.com") && /accepted/.test(m.s
 // once it's finished, it's paid a week at a time
 db.raw.prepare("UPDATE orders SET status = 'awaiting payment', paid_total = 5 WHERE id = ?").run(cid);
 [st, r] = await call("/api/billing?id=" + cid, null, { token: "bo-token" });
-assert(r.amount === 300 && /week/.test(r.label), "when it's finished, it's paid $300 a week (" + r.amount + ", " + r.label + ")");
+assert(r.amount === 299 && /week/.test(r.label), "when it's finished, it's paid $299 a week, so $5 + 5 x $299 = $1500 (" + r.amount + ", " + r.label + ")");
 db.raw.prepare("UPDATE orders SET status = 'awaiting deposit', paid_total = 0 WHERE id = ?").run(cid);
 { const t = planTotals(250); assert(t.onetime.total === 250 && t.weeks3.total === 275 && t.weeks5.total === 300, "a $250 price: $250 once, $275 over 3 weeks, $300 over 5 weeks"); }
 { const t = planTotals(100); assert(t.weeks3.total === 110 && t.weeks5.total === 120, "a $100 price: $110 over 3 weeks, $120 over 5 weeks"); }

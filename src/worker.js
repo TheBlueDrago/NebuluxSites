@@ -47,9 +47,18 @@ export const PAY_PLANS = {
   weeks3: { name: "3 weeks", weeks: 3, rank: 1, pct: 10, cap: 25, priority: "Faster priority", blurb: "Three weekly payments. We start after every one-time website." },
   weeks5: { name: "5 weeks", weeks: 5, rank: 2, pct: 20, cap: 50, priority: "Standard priority", blurb: "Five weekly payments, the smallest each week. Standard priority." },
 };
+// The weekly payments after the $5 starting fee: the rest split as evenly as it goes, the bigger ones first,
+// so they always add up to the total. A rest smaller than the number of weeks is paid in fewer weeks.
+export function weeklyPays(total, weeks) {
+  const rest = Math.max(0, Math.round(total) - DEPOSIT); if (!rest) return [];
+  const n = Math.max(1, Math.min(weeks, rest)), q = Math.floor(rest / n), r = rest % n;
+  return Array.from({ length: n }, (_, i) => q + (i < r ? 1 : 0));
+}
+export const payWords = (pays) => !pays.length ? "nothing more" : pays.every((x) => x === pays[0]) ? (pays.length === 1 ? "$" + pays[0] : pays.length + " weekly payments of $" + pays[0]) : "weekly payments of " + pays.map((x) => "$" + x).join(", ").replace(/, ([^,]*)$/, " and $1");
 export function planTotals(price, firstOff = 0) {
   const base = Math.max(DEPOSIT, Math.round(price - price * (firstOff || 0) / 100));
-  return Object.fromEntries(Object.entries(PAY_PLANS).map(([id, p]) => { const total = base + Math.min(p.cap, Math.round(base * p.pct / 100)); return [id, { ...p, total, extra: total - base, weekly: Math.ceil(total / p.weeks) }]; }));
+  // a weekly plan only shows when every week is at least $5 (a $6 website is just paid once)
+  return Object.fromEntries(Object.entries(PAY_PLANS).filter(([, p]) => p.weeks === 1 || base + Math.min(p.cap, Math.round(base * p.pct / 100)) - DEPOSIT >= 5 * p.weeks).map(([id, p]) => { const total = base + Math.min(p.cap, Math.round(base * p.pct / 100)); const pays = p.weeks > 1 ? weeklyPays(total, p.weeks) : []; return [id, { ...p, total, extra: total - base, pays, weekly: pays[0] || 0 }]; }));
 }
 // One price for a plan and its add-ons, worked out in one place: the order itself, the quote estimator
 // on the home page (/api/quote) and the emails all use this, so they can never disagree.
@@ -150,7 +159,7 @@ async function allow(key, max, sec) {
 // What the customer owes right now: the $5 starting fee after we accept a request, then the rest
 // (one payment, or one month at a time on the monthly plans) once the website is finished.
 const INSTALL = { monthly5: 49, monthly3: 75 };
-const instFor = (o) => { const p = PAY_PLANS[o.plan]; if (p && p.weeks > 1) { const n = Math.ceil((o.price || 0) / p.weeks); return [n, `weekly payment ($${n}/week)`]; } const m = INSTALL[o.package]; return m ? [m, `monthly payment ($${m}/month)`] : [0, ""]; };
+const instFor = (o) => { const p = PAY_PLANS[o.plan]; if (p && p.weeks > 1) { const pays = weeklyPays(o.price || 0, p.weeks); let paid = Math.max(0, (o.paid_total || 0) - DEPOSIT), k = 0; while (k < pays.length && paid >= pays[k]) { paid -= pays[k]; k++; } const n = k < pays.length ? pays[k] - paid : 0; return [n, `weekly payment ${Math.min(k + 1, pays.length)} of ${pays.length} ($${n})`]; } const m = INSTALL[o.package]; return m ? [m, `monthly payment ($${m}/month)`] : [0, ""]; };
 function billFor(o) {
   const paid = o.paid_total || 0, left = Math.max(0, (o.price || 0) - paid);
   if (o.status === "awaiting deposit" && left > 0) return { due: "deposit", amount: Math.min(5, left), label: "starting fee", paid, left };
@@ -887,11 +896,13 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     if (!cur) return json({ error: "That price isn't waiting for an answer anymore." }, 400);
     const plan = yes ? String(body.plan || "") : "";
     if (yes && !PAY_PLANS[plan]) return json({ error: "Pick how you want to pay: one time, 3 weeks or 5 weeks." }, 400);
+    if (yes && !planTotals(cur.price, cur.first_off)[plan]) return json({ error: "That plan isn't open for this price. Pick one of the plans shown." }, 400);
     const total = yes ? planTotals(cur.price, cur.first_off)[plan].total : cur.price;
+    const need = yes && /^\d{4}-\d{2}-\d{2}$/.test(String(body.deadline || "")) ? String(body.deadline) : "";
     // the price only changes here, once, from the owner's price to the chosen plan's total
-    const done = await db.prepare("UPDATE orders SET status = ?, plan = ?, price = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'awaiting approval' AND price = ?").bind(yes ? "awaiting deposit" : "cancelled", plan, total, new Date().toISOString(), id, u.id, cur.price).run();
+    const done = await db.prepare("UPDATE orders SET status = ?, plan = ?, price = ?, deadline = CASE WHEN ? != '' THEN ? ELSE deadline END, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'awaiting approval' AND price = ?").bind(yes ? "awaiting deposit" : "cancelled", plan, total, need, need, new Date().toISOString(), id, u.id, cur.price).run();
     if (!done.meta || !done.meta.changes) return json({ error: "That price isn't waiting for an answer anymore." }, 400);
-    const o = { price: total }, pp = PAY_PLANS[plan], how = !yes ? "" : pp.weeks > 1 ? ` over ${pp.weeks} weeks ($${Math.ceil(total / pp.weeks)} a week once it's finished)` : " in one payment";
+    const o = { price: total }, pp = PAY_PLANS[plan], how = !yes ? "" : pp.weeks > 1 ? ` over ${pp.weeks} weeks: $5 to start, then ${payWords(weeklyPays(total, pp.weeks))} once it's finished` : " in one payment";
     if (env.AIDB) await env.AIDB.prepare(yes ? "UPDATE site_orders SET status = 'awaiting deposit' WHERE id = ?" : "DELETE FROM site_orders WHERE id = ?").bind(id).run().catch(() => {});
     await logAct(env, req, yes ? "price accepted" : "price declined", u, `${id} · $${o ? o.price : 0}`);
     await mail(env, env.OWNER_EMAIL, `${u.name} ${yes ? "accepted" : "said no to"} the price for ${id}`, yes ? `${u.name} (${u.email}) accepted $${o.price} for ${id}, paying${how} (${yes ? pp.priority.toLowerCase() : ""}). They've been asked for the $5 starting fee; you can start once it's paid.` : `${u.name} (${u.email}) didn't accept the price of $${o ? o.price : 0} for ${id}. The request was closed and nothing was charged.`).catch(() => {});

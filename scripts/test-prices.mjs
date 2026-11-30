@@ -11,7 +11,8 @@ const home = page("index.html");
 // Every website gets its own price; it can be paid once, over 3 weeks or over 5 weeks, never more than $50 extra.
 ok(home.includes("never more than $50 extra") && home.includes("1st in line") && home.includes("Pay weekly if you want"), "home: the ways to pay and the order they're built in");
 ok(PAY_PLANS.onetime.rank === 0 && PAY_PLANS.weeks3.rank === 1 && PAY_PLANS.weeks5.rank === 2, "one time first, then 3 weeks, then 5 weeks");
-for (const p of [5, 40, 99, 250, 1000, 25000]) { const t = planTotals(p); ok(t.onetime.total === p && t.weeks3.total - p <= 25 && t.weeks5.total - p <= 50 && t.weeks3.total <= t.weeks5.total, `a $${p} price: $${t.onetime.total}, $${t.weeks3.total}, $${t.weeks5.total} (never more than $50 extra)`); }
+for (const p of [5, 40, 99, 250, 1000, 25000]) { const t = planTotals(p), w3 = t.weeks3, w5 = t.weeks5; ok(t.onetime.total === p && (!w3 || w3.total - p <= 25) && (!w5 || w5.total - p <= 50) && (!w3 || !w5 || w3.total <= w5.total), `a $${p} price: one time is $${p}, the weekly plans add at most $25 and $50`); for (const w of [w3, w5]) if (w) ok(5 + w.pays.reduce((a, b) => a + b, 0) === w.total && w.pays.every((x) => x >= 5), `a $${p} price over ${w.weeks} weeks: $5 + ${w.pays.join(" + ")} adds up to $${w.total}`); }
+{ const t = planTotals(6); ok(!t.weeks3 && !t.weeks5 && t.onetime.total === 6, "a $6 website is paid once: the weekly plans only open when every week is at least $5"); }
 for (const [id, a] of Object.entries(ADDONS)) ok(Number.isInteger(a.price) && a.price > 0 && a.name && a.blurb, `add-on ${id} has a name, blurb and whole-dollar price`);
 // The search-engine data (JSON-LD) on the home page lists the same prices.
 const raw = readFileSync(new URL("public/index.html", R), "utf8");

@@ -228,7 +228,10 @@ const FEAT = {
 fetch("/api/packages").then((r) => r.json()).then(({ addons, payPlans }) => {
   if (addons) document.getElementById("addonbar").innerHTML = `<h3>Add-ons</h3><p>Add any of these to your request. They're included in the price we send you.</p><div>${Object.values(addons).map((a) => `<span title="${a.blurb.replace(/"/g, "&quot;")}">${a.name} <b>+$${a.price}</b></span>`).join("")}</div>`;
   const P = payPlans || {}, ids = ["onetime", "weeks3", "weeks5"].filter((k) => P[k]);
-  const totals = (price) => Object.fromEntries(ids.map((k) => { const p = P[k], t = price + Math.min(p.cap, Math.round(price * p.pct / 100)); return [k, { ...p, total: t, extra: t - price, weekly: Math.ceil(t / p.weeks) }]; }));
+  // the same math as the server: $5 to start, then the rest split as evenly as it goes over the weeks (it always adds up);
+  // a weekly plan only opens when every week is at least $5
+  const pays = (t, w) => { const rest = Math.max(0, t - 5); if (!rest) return []; const n = Math.max(1, Math.min(w, rest)), q = Math.floor(rest / n), r = rest % n; return Array.from({ length: n }, (_, i) => q + (i < r ? 1 : 0)); };
+  const totals = (price) => Object.fromEntries(ids.map((k) => { const p = P[k], t = price + Math.min(p.cap, Math.round(price * p.pct / 100)), L = p.weeks > 1 ? pays(t, p.weeks) : []; return [k, { ...p, total: t, extra: t - price, pays: L, open: p.weeks === 1 || t - 5 >= 5 * p.weeks }]; }));
   document.getElementById("plans").innerHTML = ids.map((id, i) => {
     const p = P[id], best = id === "onetime";
     return `<div class="plan rv d${i}${best ? " best" : ""}"><span class="tagp">${best ? "Best deal · " : ""}${p.priority}</span><h3>${best ? "One payment" : "Over " + p.name}</h3><div class="pr">${best ? "+$0" : "+" + p.pct + "%"}<small>${best ? " extra" : " max $" + p.cap}</small></div><div class="tot">${best ? "Your price, paid once" : p.weeks + " weekly payments, never more than $" + p.cap + " extra"}</div><ul>${(FEAT[id] || []).map((f) => `<li>${f}</li>`).join("")}</ul><a class="btn ${best ? "lux" : "glass"}" href="/account.html?package=custom#req">Ask for your price</a></div>`;
@@ -239,9 +242,12 @@ fetch("/api/packages").then((r) => r.json()).then(({ addons, payPlans }) => {
   qp.innerHTML = ids.map((k) => `<button type="button" data-p="${k}" class="${k === qPlan ? "on" : ""}" aria-pressed="${k === qPlan}"><b>${P[k].name}</b><span>${P[k].priority}</span></button>`).join("");
   const money = (n) => "$" + n.toLocaleString();
   const quote = () => {
-    const price = Math.max(5, Math.min(100000, Math.round(+qi.value || 0))), t = totals(price)[qPlan];
-    document.getElementById("qTotal").textContent = t.weeks > 1 ? money(t.weekly) + "/week" : money(t.total);
-    document.getElementById("qLines").innerHTML = [["Your price", money(price)], ...(t.weeks > 1 ? [["Paying over " + t.weeks + " weeks", "+" + money(t.extra)], ["Total", money(t.total)], [t.weeks + " payments of about", money(t.weekly)]] : [["Paid in one payment", "no extra"]]), ["Due when you accept", "$5"], ["Priority", t.priority.replace(" priority", "").toLowerCase()]].map(([a, b]) => `<li><span>${a}</span><b>${b}</b></li>`).join("");
+    const price = Math.max(5, Math.min(100000, Math.round(+qi.value || 0))), all = totals(price);
+    qp.querySelectorAll("button").forEach((b) => { const o = all[b.dataset.p].open; b.disabled = !o; b.title = o ? "" : "For a price this small, the website is paid once"; });
+    if (!all[qPlan].open) { qPlan = "onetime"; qp.querySelectorAll("button").forEach((x) => { x.classList.toggle("on", x.dataset.p === qPlan); x.setAttribute("aria-pressed", x.dataset.p === qPlan); }); }
+    const t = all[qPlan], L = t.pays, words = !L.length ? "nothing more" : L.every((x) => x === L[0]) ? L.length + " \u00d7 " + money(L[0]) : L.map(money).join(", ");
+    document.getElementById("qTotal").textContent = money(t.total);
+    document.getElementById("qLines").innerHTML = [["Your price", money(price)], ...(t.weeks > 1 ? [["Paying over " + t.weeks + " weeks", "+" + money(t.extra)], ["Total", money(t.total)], ["Due when you accept", "$5"], ["Then, one a week once it's finished", words]] : [["Paid in one payment", "no extra"], ["Due when you accept", "$5"], ["Then, once it's finished", money(Math.max(0, t.total - 5))]]), ["Priority", t.priority.replace(" priority", "").toLowerCase()]].map(([a, b]) => `<li><span>${a}</span><b>${b}</b></li>`).join("");
   };
   qp.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; qPlan = b.dataset.p; qp.querySelectorAll("button").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); }); quote(); });
   qi.addEventListener("input", quote); quote();
