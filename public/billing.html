@@ -75,6 +75,10 @@ async function start() {
     if (!c.ok) { $("promoMsg").textContent = c.error || "That code isn't valid."; $("promoMsg").className = "err"; return; }
     start();
   };
+  if (r.payments_off) {
+    $("payF").innerHTML = `<p class="muted">Payments are turned off until they're set up, so nothing can be paid or charged yet. We'll email you when you can pay here. We will never ask you to pay by email, chat or a link outside this site.</p>`;
+    return;
+  }
   if (!r.stripe) {
     $("payF").innerHTML = r.pay_link ? `<a class="btn paybtn" href="${esc(r.pay_link)}" target="_blank" rel="noopener noreferrer">Pay ${money(r.amount)}</a>` : `<p class="muted">Payments are being set up. We'll email you as soon as you can pay here.</p>`;
     return;

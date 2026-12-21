@@ -3,7 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import worker from "../src/worker.js";
+import worker, { PAYMENTS_ON, PAYMENTS_OFF, setPaymentsForTests } from "../src/worker.js";
 
 let failed = 0;
 const assert = (c, m) => { if (!c) { failed++; console.error("FAIL", m); } else console.log("ok", m); };
@@ -20,11 +20,12 @@ function d1() {
 }
 const db = d1();
 const HOST = "https://nebuluxsites.thebluedragonstriker.workers.dev";
-let sessions = {}, intents = {}, created = [], mails = [], stripeDown = false;
+let sessions = {}, intents = {}, created = [], mails = [], stripeDown = false, stripeHits = 0;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
   if (u.includes("api.resend.com")) { mails.push(JSON.parse(init.body)); return new Response("{}"); }
   if (u.startsWith("https://api.stripe.com/v1/")) {
+    stripeHits++;
     if (stripeDown) return new Response('{"error":{"message":"nope"}}', { status: 500 });
     const p = u.slice("https://api.stripe.com/v1/".length);
     if (p === "checkout/sessions" && init.method === "POST") { const form = Object.fromEntries(new URLSearchParams(init.body)); created.push({ form, auth: init.headers.authorization }); return new Response(JSON.stringify({ id: "cs_test_new", url: "https://checkout.stripe.com/c/pay/cs_test_new" })); }
@@ -49,7 +50,26 @@ const row = (id) => db.raw.prepare("SELECT * FROM orders WHERE id = ?").get(id);
 const paidSession = (id, over = {}) => ({ id, status: "complete", payment_status: "paid", currency: "usd", amount_total: 500, client_reference_id: "u1", payment_intent: "pi_1", metadata: { order_id: "NS1", due: "deposit", user_id: "u1" }, ...over });
 
 order("NS1", "awaiting deposit");
+// ---- payments are OFF (owner 2026-12-21): even with the Stripe key set, nothing opens or is shown ----
+db.raw.prepare("UPDATE orders SET pay_link = 'https://pay.example/abc' WHERE id = 'NS1'").run();
 let [s, d] = await call("/api/billing?id=NS1");
+assert(PAYMENTS_ON === false && s === 200 && d.payments_off === true && d.stripe === false && d.pay_link === "" && d.pending === "", "payments off: the Billing page shows no Pay button and no payment link");
+{
+  const before = stripeHits;
+  [s, d] = await call("/api/pay/checkout", { id: "NS1" });
+  assert(s === 503 && d.error === PAYMENTS_OFF && !d.url, "payments off: no checkout opens");
+  [s, d] = await call("/api/pay/confirm", { id: "NS1", session: "cs_test_x" });
+  assert(s === 503 && !d.ok, "payments off: nothing is confirmed as paid");
+  assert((stripeHits) === before, "payments off: nothing is sent to Stripe");
+}
+{
+  const page = readFileSync(new URL("../public/billing.html", import.meta.url), "utf8"), legal = readFileSync(new URL("../public/legal.html", import.meta.url), "utf8");
+  assert(/if \(r\.payments_off\)[\s\S]{0,200}Payments are turned off/.test(page), "payments off: the Billing page says payments are turned off");
+  assert(/Payments are turned off for now/.test(legal) && /it's a scam/.test(legal) && /payments are turned off for now, so we collect no payment details/.test(legal), "payments off: the Terms and Privacy say so");
+}
+db.raw.prepare("UPDATE orders SET pay_link = NULL WHERE id = 'NS1'").run();
+setPaymentsForTests(true); // from here on, payments as they will work once the owner turns them on
+[s, d] = await call("/api/billing?id=NS1");
 assert(s === 200 && d.stripe === true && d.amount === 5 && d.pending === "", "the Billing page knows payments are on and what's due");
 [s, d] = await call("/api/billing?id=NS1", null, "bo-token");
 assert(s === 404, "nobody else can see your order");

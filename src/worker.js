@@ -4,6 +4,14 @@
 // sent by email (unless "Remember me" was ticked on that device, for 30 days).
 // Storage: D1 (binding DB). Emails: Resend (secret RESEND_API_KEY). Admin page: secret ADMIN_KEY.
 
+// Every payment is OFF until the owner says payments are set up (owner, 2026-12-21: "I don't want people
+// to get scammed, and me too"). While it's false, no checkout opens and no Pay button or payment link
+// is shown, even with STRIPE_SECRET_KEY set. To turn payments on: set it to true and push.
+export let PAYMENTS_ON = false;
+export const PAYMENTS_OFF = "Payments are turned off until they're set up. Nothing was charged.";
+// For scripts/test-payments.mjs only; nothing else calls it.
+export function setPaymentsForTests(on) { PAYMENTS_ON = !!on; }
+
 // The packages and prices (US dollars). Change them here.
 // price = the total; each plan's label says how it's paid.
 export const PACKAGES = {
@@ -614,6 +622,8 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     return json({ ok: true, id });
   }
   // ---- billing: Stripe's checkout page, the same as Nebulux AI's ----
+  // While payments are turned off (PAYMENTS_ON, owner 2026-12-21) nothing here starts a payment: no
+  // Stripe checkout, and no payment link the owner typed on an order is shown either.
   // Card numbers never touch this server. Stripe's page asks for the full billing address and offers
   // card, Cash App Pay, Klarna and bank (whatever is on in the Stripe dashboard). Amounts always come
   // from the order here, never from the browser, and a payment only counts after Stripe says it's PAID
@@ -631,8 +641,9 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     if (upId && !up) return json({ error: "That update isn't waiting for payment." }, 400);
     const bill = up ? { due: "upd" + up.id, amount: up.price, label: "website update", paid: o.paid_total || 0, left: 0 } : buyMsgs ? { due: "msgs", amount: MSG_PRICE, label: `${MSG_BLOCK} more messages`, paid: o.paid_total || 0, left: Math.max(0, (o.price || 0) - (o.paid_total || 0)) } : billFor(o);
     if (path === "/api/billing") {
-      return json({ order: { id: o.id, kind: o.kind, package: o.package, status: o.status, price: o.price, promo: o.promo || "", price_before: o.price_before || 0 }, ...bill, stripe: !!env.STRIPE_SECRET_KEY, pending: (o.pay_session && o.pay_due === bill.due && o.pay_session) || "", pay_link: o.pay_link || "", email: u.email, name: u.name });
+      return json({ order: { id: o.id, kind: o.kind, package: o.package, status: o.status, price: o.price, promo: o.promo || "", price_before: o.price_before || 0 }, ...bill, stripe: PAYMENTS_ON && !!env.STRIPE_SECRET_KEY, pending: PAYMENTS_ON ? (o.pay_session && o.pay_due === bill.due && o.pay_session) || "" : "", pay_link: PAYMENTS_ON ? o.pay_link || "" : "", payments_off: !PAYMENTS_ON, email: u.email, name: u.name });
     }
+    if (!PAYMENTS_ON) return json({ error: PAYMENTS_OFF }, 503);
     if (!env.STRIPE_SECRET_KEY) return json({ error: "Payments aren't set up yet. Nothing was charged." }, 503);
     if (!bill.amount) return json({ error: "Nothing to pay right now." }, 400);
     if (!(await allow("pay:" + u.id, 30, 3600))) return json({ error: "Too many tries. Please wait a bit." }, 429);
