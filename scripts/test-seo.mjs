@@ -23,3 +23,10 @@ for (const f of ["account.html", "billing.html", "admin.html", "404.html"]) asse
 const blocks = [...read("index.html").matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => { try { return JSON.parse(m[1]); } catch { return null; } });
 assert(blocks.length && blocks.every(Boolean), "every structured data block on the home page is valid JSON");
 assert(blocks.some((b) => b && b["@type"] === "WebSite" && b.name === "Nebulux Sites" && b.url === locs[0]), "the structured data names the site Nebulux Sites at its home address");
+// The security header names each directive once: a browser uses the first copy and ignores the rest, so a
+// second frame-src would block Stripe, the robot check and website previews from loading.
+const csp = (readFileSync(new URL("../src/worker.js", import.meta.url), "utf8").match(/const CSP = "([^"]+)"/) || [])[1] || "";
+const names = csp.split(";").map((d) => d.trim().split(/\s+/)[0]).filter(Boolean);
+assert(csp && names.length === new Set(names).size, "the security header names each directive only once");
+const frames = (csp.split(";").find((d) => d.trim().startsWith("frame-src")) || "");
+for (const host of ["https://challenges.cloudflare.com", "https://js.stripe.com", "https://*.workers.dev", "https://krivianbakery.com"]) assert(frames.includes(host), `frames from ${host} are allowed`);

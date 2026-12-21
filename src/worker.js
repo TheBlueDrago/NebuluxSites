@@ -1151,7 +1151,8 @@ const SAFE = {
   "cross-origin-opener-policy": "same-origin-allow-popups",
 };
 // Only our own scripts, Stripe and Google Fonts can run or load on our pages; nothing can frame them.
-const CSP = "default-src 'self'; frame-src 'self' https://krivianbakery.com; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' https://nebuluxai.com https://api.stripe.com; frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://*.workers.dev https://challenges.cloudflare.com; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests";
+// One frame-src only: a browser uses the first copy of a directive and ignores the rest.
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' https://nebuluxai.com https://api.stripe.com; frame-src 'self' https://krivianbakery.com https://js.stripe.com https://hooks.stripe.com https://*.workers.dev https://challenges.cloudflare.com; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests";
 function secure(res) {
   const r = new Response(res.body, res);
   for (const [k, v] of Object.entries(SAFE)) if (!r.headers.has(k)) r.headers.set(k, v);
