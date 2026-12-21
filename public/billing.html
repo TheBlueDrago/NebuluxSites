@@ -76,6 +76,7 @@ async function start() {
     start();
   };
   if (r.payments_off) {
+    const sec = document.querySelector(".secure"); if (sec) sec.remove();
     $("payF").innerHTML = `<p class="muted">Payments are turned off until they're set up, so nothing can be paid or charged yet. We'll email you when you can pay here. We will never ask you to pay by email, chat or a link outside this site.</p>`;
     return;
   }
