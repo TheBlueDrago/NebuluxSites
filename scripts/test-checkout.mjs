@@ -167,3 +167,19 @@ const src = readFileSync(new URL("../src/worker.js", import.meta.url), "utf8");
 assert(!/payment_intents", \{/.test(src) && !/STRIPE_PUBLISHABLE_KEY/.test(src.replace(/\/\/.*$/gm, "")), "no leftovers from the old card form");
 
 if (failed) { console.error(`\n${failed} failed`); process.exit(1); }
+
+// home page says payments are off (2026-12-22), and the order form doesn't price extra messages.
+{
+  const home = readFileSync(new URL("../public/index.html", import.meta.url), "utf8"), acct2 = readFileSync(new URL("../public/account.html", import.meta.url), "utf8");
+  if (PAYMENTS_ON === false) assert(/id="payoff"[^>]*>Payments are turned off for now, so nothing can be paid or charged yet\. You can still send a request free, and we'll email you when payments open\.<\/p>/.test(home), "payments off: the home page says so under the prices");
+  assert(!/10 more cost \$1/.test(acct2), "the order form doesn't say extra messages cost $1 (the messages box says so only once payments are on)");
+}
+
+// sample site is labeled (2026-12-22): Golden Batch is ours, not a customer's, so no page calls it a real customer
+// website or shows goldenbatch.com (a domain someone else owns); the FAQ says "reasonable changes" like the Terms.
+{
+  const home = readFileSync(new URL("../public/index.html", import.meta.url), "utf8"), ex = readFileSync(new URL("../public/examples.html", import.meta.url), "utf8");
+  assert(!/goldenbatch\.com/.test(home.replace(/<span class="url" id="tUrl">goldenbatch\.com<\/span>/, "")) && !/goldenbatch\.com/.test(ex), "no page shows goldenbatch.com as a site we built");
+  assert(!/Real websites\.<br>Built by us\./.test(home) && /Golden Batch is our own sample site/.test(home) && /Our sample site · cookie shop/.test(home) && /Our own sample cookie shop/.test(ex), "Golden Batch is labeled as our sample site");
+  assert(!/we make changes until you're happy/.test(home) && (home.match(/we make reasonable changes until you're happy/g) || []).length === 2, "the FAQ says reasonable changes, like the Terms");
+}
