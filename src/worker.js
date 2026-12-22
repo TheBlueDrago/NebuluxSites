@@ -34,6 +34,9 @@ export const ADDONS = {
 // Messages: a customer gets FREE_MSGS free messages on each order. After that they buy
 // MSG_BLOCK more for MSG_PRICE dollars on the Billing page (so people describe things up front).
 const FREE_MSGS = 5, MSG_BLOCK = 10, MSG_PRICE = 1;
+// When they run out: once payments are open they can buy more; while payments are off (PAYMENTS_ON) there's
+// nothing to buy, so no price is shown and they're pointed to email support, which is always free.
+const outOfMsgs = () => PAYMENTS_ON ? `You've used your messages. Get ${MSG_BLOCK} more for $${MSG_PRICE}.` : "You've used the messages for this order. Email support@nebuluxai.com (or reply to your order email) and we'll help.";
 // A customer's first website: FIRST_OFF percent off the plan (not the add-ons), applied automatically.
 const FIRST_OFF = 30, FIRST_DAYS = 2;
 // Who still gets it: no earlier order that went ahead, and the account is under 2 days old.
@@ -870,18 +873,18 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     if (req.method === "POST") {
       const text = clip(String(body.text || "").trim(), 2000);
       if (!text) return json({ error: "Type a message." }, 400);
-      if ((o.msg_credits ?? FREE_MSGS) <= 0) return json({ error: `You've used your messages. Get ${MSG_BLOCK} more for $${MSG_PRICE}.`, needMessages: true }, 402);
+      if ((o.msg_credits ?? FREE_MSGS) <= 0) return json({ error: outOfMsgs(), needMessages: true, payments: PAYMENTS_ON }, 402);
       if (!(await allow("msg:" + u.id, 20, 3600))) return json({ error: "You've sent a lot of messages. Please wait a bit." }, 429);
       // Use up one message first (only if one is left), then save it: two sends at once can't go past zero.
       const used = await db.prepare("UPDATE orders SET msg_credits = COALESCE(msg_credits, ?) - 1 WHERE id = ? AND COALESCE(msg_credits, ?) > 0").bind(FREE_MSGS, id, FREE_MSGS).run();
-      if (!used.meta || !used.meta.changes) return json({ error: `You've used your messages. Get ${MSG_BLOCK} more for $${MSG_PRICE}.`, needMessages: true }, 402);
+      if (!used.meta || !used.meta.changes) return json({ error: outOfMsgs(), needMessages: true, payments: PAYMENTS_ON }, 402);
       await db.prepare("INSERT INTO messages (order_id, sender, text, at) VALUES (?, 'customer', ?, ?)").bind(id, text, new Date().toISOString()).run();
       await logAct(env, req, "message", u, id + " · " + text.slice(0, 120));
       await mail(env, env.OWNER_EMAIL, `New message on ${id} from ${u.name}`, `${u.name} (${u.email}) wrote about ${o.kind || id}:\n\n${text}\n\nReply on the admin page: ${SITE}/admin.html`);
     }
     const r = await db.prepare("SELECT sender, text, at FROM messages WHERE order_id = ? ORDER BY id LIMIT 300").bind(id).all();
     const left = (await db.prepare("SELECT msg_credits FROM orders WHERE id = ?").bind(id).first()).msg_credits ?? FREE_MSGS;
-    return json({ messages: r.results || [], sent: await sent(), left, block: MSG_BLOCK, price: MSG_PRICE });
+    return json({ messages: r.results || [], sent: await sent(), left, block: MSG_BLOCK, price: PAYMENTS_ON ? MSG_PRICE : 0, payments: PAYMENTS_ON });
   }
   // ---- Monitor: a finished website's health, and paid update requests ----
   if (path === "/api/monitor") {

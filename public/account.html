@@ -369,9 +369,9 @@ function drawMsgs(id, list, info) {
   const note = document.getElementById("mn-" + id);
   if (note && info && info.left != null) {
     note.innerHTML = info.left > 0
-      ? `${info.left} message${info.left > 1 ? "s" : ""} left. Put everything in one message when you can. When they run out, you can get ${info.block} more for $${info.price}.`
-      : `You've used your messages. <a class="btn" style="padding:7px 14px;margin-left:6px" href="/billing.html?id=${encodeURIComponent(id)}&buy=msgs">Get ${info.block} more for $${info.price}</a>`;
-    const f = el.parentElement.querySelector(".mform input"); if (f) { f.disabled = info.left <= 0; f.placeholder = info.left > 0 ? "Ask a question or request a change…" : "Get more messages to keep chatting"; }
+      ? `${info.left} message${info.left > 1 ? "s" : ""} left. Put everything in one message when you can. ${info.payments === true ? `When they run out, you can get ${info.block} more for $${info.price}.` : `When they run out, you can still email us at <a href="mailto:support@nebuluxai.com">support@nebuluxai.com</a>.`}`
+      : info.payments === true ? `You've used your messages. <a class="btn" style="padding:7px 14px;margin-left:6px" href="/billing.html?id=${encodeURIComponent(id)}&buy=msgs">Get ${info.block} more for $${info.price}</a>` : `You've used the messages for this order. Email <a href="mailto:support@nebuluxai.com">support@nebuluxai.com</a> (or reply to your order email) and we'll help.`;
+    const f = el.parentElement.querySelector(".mform input"); if (f) { f.disabled = info.left <= 0; f.placeholder = info.left > 0 ? "Ask a question or request a change…" : info.payments === true ? "Get more messages to keep chatting" : "Email support@nebuluxai.com to keep talking"; }
   }
   el.innerHTML = list.length ? list.map((m) => `<div class="m ${m.sender === "owner" ? "them" : "me"}"><span>${esc(m.text)}</span><small>${m.sender === "owner" ? "Nebulux Sites" : "You"} · ${new Date(m.at).toLocaleString()}</small></div>`).join("") : '<p class="muted">No messages yet. Ask us anything about your website.</p>';
   el.scrollTop = el.scrollHeight;

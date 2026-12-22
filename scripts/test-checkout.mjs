@@ -68,6 +68,21 @@ assert(PAYMENTS_ON === false && s === 200 && d.payments_off === true && d.stripe
   assert(/Payments are turned off for now/.test(legal) && /it's a scam/.test(legal) && /payments are turned off for now, so we collect no payment details/.test(legal), "payments off: the Terms and Privacy say so");
 }
 db.raw.prepare("UPDATE orders SET pay_link = NULL WHERE id = 'NS1'").run();
+
+// ---- messages while payments are off: no price and no buy button; when they run out, email support ----
+{
+  order("NM1", "in progress");
+  let [s, d] = await call("/api/messages?id=NM1");
+  assert(s === 200 && d.left === 5 && d.payments === false && d.price === 0, "payments off: messages show no price (5 included)");
+  for (let i = 0; i < 5; i++) [s, d] = await call("/api/messages", { id: "NM1", text: "Question " + (i + 1) });
+  assert(s === 200 && d.left === 0, "payments off: the 5 included messages can be sent");
+  [s, d] = await call("/api/messages", { id: "NM1", text: "One more" });
+  assert(s === 402 && d.needMessages === true && d.payments === false && !/\$/.test(d.error) && /support@nebuluxai\.com/.test(d.error), "payments off: a 6th message isn't sold; it points to email support (" + d.error + ")");
+  const acct = readFileSync(new URL("../public/account.html", import.meta.url), "utf8");
+  assert(/info\.payments === true \? `You've used your messages\. <a class="btn"/.test(acct) && /: `You've used the messages for this order\. Email <a href="mailto:support@nebuluxai\.com">/.test(acct), "payments off: the order page shows the buy-messages button only once payments are on, and support's email otherwise");
+  const legal = readFileSync(new URL("../public/legal.html", import.meta.url), "utf8");
+  assert(/Each order includes 5 messages/.test(legal) && /Once payments open, you can get 10 more messages for \$1/.test(legal) && /always free/.test(legal), "the Terms say each order includes 5 messages, and what more cost once payments open");
+}
 setPaymentsForTests(true); // from here on, payments as they will work once the owner turns them on
 [s, d] = await call("/api/billing?id=NS1");
 assert(s === 200 && d.stripe === true && d.amount === 5 && d.pending === "", "the Billing page knows payments are on and what's due");
@@ -135,6 +150,14 @@ assert(row("NS3").pay_session === "cs_bad", "another bank payment is waiting");
 intents.pi_bad = { status: "requires_payment_method" };
 [s, d] = await call("/api/pay/confirm", { id: "NS3", session: "cs_bad" });
 assert(s === 400 && row("NS3").pay_session === "" && row("NS3").paid_total === 0, "if the bank refuses, it's forgotten and they can pay again");
+
+// ---- messages once payments are on: the 6th message offers 10 more for $1 ----
+{
+  let [s, d] = await call("/api/messages?id=NM1");
+  assert(s === 200 && d.payments === true && d.price === 1 && d.block === 10, "payments on: more messages are offered (10 for $1)");
+  [s, d] = await call("/api/messages", { id: "NM1", text: "One more" });
+  assert(s === 402 && /Get 10 more for \$1/.test(d.error), "payments on: out of messages offers 10 more for $1");
+}
 
 // ---- the page ----
 const page = readFileSync(new URL("../public/billing.html", import.meta.url), "utf8");
