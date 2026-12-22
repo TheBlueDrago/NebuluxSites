@@ -49,6 +49,12 @@ const plans = /export const PAY_PLANS = \{([\s\S]*?)\n\};/.exec(worker);
 assert(plans && /weeks3/.test(plans[1]) && /weeks5/.test(plans[1]) && /3-week or 5-week plan can't be cancelled once accepted/.test(text), "the plans named in the Terms (3 and 5 weeks) are the ones the code has");
 assert(/delete your account from your dashboard/.test(text) && /"\/api\/account\/delete"/.test(worker), "the Terms say accounts can be deleted from the dashboard, which they can");
 
+// ---- the robot check (2026-12-22): account.html loads Cloudflare Turnstile, so the Privacy section names it ----
+{
+  const acct = readFileSync(new URL("../public/account.html", import.meta.url), "utf8");
+  if (/challenges\.cloudflare\.com\/turnstile/.test(acct)) assert(/Cloudflare for hosting and the "I'm not a robot" check on sign-up and Forgot password/.test(text), "Privacy: names Cloudflare's robot check, which sign-up and Forgot password load");
+}
+
 // ---- the date ----
 const m = /Last updated ([A-Z][a-z]+ \d{1,2}, \d{4})/.exec(legal);
 assert(m && !isNaN(Date.parse(m[1])), "the page has a real Last updated date" + (m ? ` (${m[1]})` : ""));
