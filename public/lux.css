@@ -82,7 +82,7 @@ details.msgs{max-width:none;margin:16px 0 0}
 @keyframes dorb{50%{transform:translateY(-8px) scale(1.05)}}
 .dhow{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:26px;text-align:left}
 .dhow div{padding:16px;border-radius:18px;background:rgba(0,0,0,.25);border:1px solid var(--line)}
-.dhow i{display:grid;place-items:center;width:30px;height:30px;border-radius:10px;font-style:normal;font-weight:800;background:linear-gradient(135deg,var(--accent2),var(--accent));margin-bottom:10px}
+.dhow i{display:grid;place-items:center;width:30px;height:30px;border-radius:10px;font-style:normal;font-weight:800;background:linear-gradient(135deg,var(--accent2),var(--accentdeep,#a63fd6));margin-bottom:10px}
 .dhow b{display:block}.dhow span{font-size:13px;color:var(--muted)}
 @media (max-width:860px){.dhow{grid-template-columns:1fr 1fr}.dhero{padding:20px}}
 @media (prefers-reduced-motion:reduce){.dmain::before,.dhero::after,.bar div,.dorb,.dmain>div{animation:none}}
