@@ -135,6 +135,74 @@ async function mail(env, to, subject, text) {
   await resend(env, { to: [to], subject, text, html: mailHtml(subject, text) });
 }
 
+// ---- finished websites' ZIP files: a saved copy that never goes away (owner 2026-12-21) ----
+// Once an order is complete, its ZIP (from the website's GitHub repo or the owner's ZIP link) is saved
+// here in pieces, so the customer can always download it again from their dashboard, even if the repo or
+// link changes or goes away. It's also emailed to them, attached when it's small enough.
+export const ZIP_PART = 1200000, ZIP_MAX = 40000000, ZIP_MAIL_MAX = 10000000;
+const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = (s) => { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
+const zipName = (o) => (String(o.kind || "website").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "website") + "-" + String(o.id).toLowerCase() + ".zip";
+const mb = (n) => (n / 1e6 >= 1 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB");
+async function fetchZip(env, o) {
+  let r = null;
+  try {
+    if (o.github) r = env.GITHUB_TOKEN
+      ? await fetch(`https://api.github.com/repos/${o.github}/zipball`, { headers: { authorization: "Bearer " + env.GITHUB_TOKEN, "user-agent": "nebulux-sites" } })
+      : await fetch(`https://codeload.github.com/${o.github}/zip/HEAD`, { headers: { "user-agent": "nebulux-sites" } });
+    else if (/^https:\/\//.test(o.zip_url || "")) r = await fetch(o.zip_url, { headers: { "user-agent": "nebulux-sites" } });
+  } catch { return null; }
+  if (!r || !r.ok) return null;
+  if (+(r.headers.get("content-length") || 0) > ZIP_MAX) return { tooBig: true };
+  const u8 = new Uint8Array(await r.arrayBuffer());
+  if (u8.length > ZIP_MAX) return { tooBig: true };
+  if (u8.length < 22 || u8[0] !== 0x50 || u8[1] !== 0x4b) return null; // not a ZIP file
+  return { bytes: u8 };
+}
+// A new copy only replaces the old one once all of it is saved, so a failed save never loses the ZIP.
+async function saveZip(env, db, o) {
+  const got = await fetchZip(env, o);
+  if (!got || !got.bytes) return got;
+  const tmp = o.id + "~new";
+  await db.prepare("DELETE FROM zips WHERE order_id = ?").bind(tmp).run();
+  for (let i = 0, n = 0; i < got.bytes.length; i += ZIP_PART, n++) await db.prepare("INSERT INTO zips (order_id, n, data) VALUES (?, ?, ?)").bind(tmp, n, b64(got.bytes.subarray(i, i + ZIP_PART))).run();
+  await db.batch([
+    db.prepare("DELETE FROM zips WHERE order_id = ?").bind(o.id),
+    db.prepare("UPDATE zips SET order_id = ? WHERE order_id = ?").bind(o.id, tmp),
+    db.prepare("UPDATE orders SET zip_name = ?, zip_size = ?, zip_saved_at = ? WHERE id = ?").bind(zipName(o), got.bytes.length, Date.now(), o.id),
+  ]);
+  return got;
+}
+async function loadZip(db, id) {
+  const r = await db.prepare("SELECT data FROM zips WHERE order_id = ? ORDER BY n").bind(id).all();
+  const parts = (r.results || []).map((x) => unb64(String(x.data || "")));
+  if (!parts.length) return null;
+  const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+  let at = 0; for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+const PUT_ONLINE = "To put it online for free, go to nebuluxai.com, log in, open Website Designer, press New website, choose Upload ZIP and pick the file (best for one-page websites). For websites with several pages, use Cloudflare Pages (also free) or any other host. Then connect your domain. Reply to this email if you get stuck.";
+// Saves the ZIP (unless it's saved already and no fresh copy is asked for) and emails it to the customer:
+// attached when it's small enough, and always with the dashboard link where it stays for good.
+async function deliverZip(env, db, id, { intro = "", subject = "Your website is ready to download!", fresh = false } = {}) {
+  const o = await db.prepare("SELECT id, kind, status, github, zip_url, zip_saved_at, zip_mailed, email, name FROM orders WHERE id = ?").bind(id).first();
+  if (!o || o.status !== "complete") return { ok: false, error: "Only finished (complete) websites have a ZIP." };
+  if (!o.github && !o.zip_url && !o.zip_saved_at) return { ok: false, error: "Connect the website's GitHub repo (or add a ZIP link) first." };
+  if (o.zip_mailed && !fresh) return { ok: true, already: true };
+  let bytes = null, got = null;
+  if (fresh || !o.zip_saved_at) { got = await saveZip(env, db, o); bytes = got && got.bytes; }
+  const why = got && got.tooBig ? "The ZIP is bigger than " + mb(ZIP_MAX) + ", so it couldn't be saved." : "The GitHub repo or ZIP link didn't give a ZIP file.";
+  // A new copy was asked for but couldn't be made: keep the saved one, send nothing, and say why.
+  if (fresh && !bytes && o.zip_saved_at) return { ok: false, error: why + " The customer still has the copy saved before." };
+  if (!bytes && o.zip_saved_at) bytes = await loadZip(db, o.id);
+  if (!bytes) await mail(env, env.OWNER_EMAIL, `Couldn't save the ZIP for ${o.id}`, `${why} ${o.name || "The customer"} (${o.email}) can't download their website until it's fixed. Fix the repo or link, then press Send ZIP again on the admin page:\n\n${SITE}/admin.html`);
+  const name = zipName(o), attach = !!bytes && bytes.length <= ZIP_MAIL_MAX;
+  const text = `Hi ${o.name || "there"},\n\n${intro ? intro + "\n\n" : ""}${attach ? `Your website is attached to this email as a ZIP file (${name}).` : bytes ? "Your website's ZIP file is too big to attach to an email, so download it from your dashboard." : "Your website's ZIP file will be on your dashboard. We'll email you as soon as it's ready."}\n\nIt stays on your dashboard for good, so you can download it again any time:\n${SITE}/account.html\n\n${PUT_ONLINE}\n\nNebulux Sites`;
+  if (env.RESEND_API_KEY && o.email) await resend(env, { to: [o.email], subject, text, html: mailHtml(subject, text), ...(attach ? { attachments: [{ filename: name, content: b64(bytes) }] } : {}) });
+  if (bytes) await db.prepare("UPDATE orders SET zip_mailed = 1 WHERE id = ?").bind(o.id).run();
+  return { ok: !!bytes, saved: !!bytes, attached: attach, size: bytes ? bytes.length : 0, error: bytes ? "" : "Couldn't get the ZIP from the GitHub repo or ZIP link." };
+}
+
 const enc = new TextEncoder();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const randomHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
@@ -290,10 +358,11 @@ async function ensure(db) {
     db.prepare("CREATE TABLE IF NOT EXISTS hits (day TEXT NOT NULL, path TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, uniq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, path))"),
     db.prepare("CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, email TEXT, name TEXT, page TEXT, at TEXT)"),
     db.prepare("CREATE TABLE IF NOT EXISTS payments (ppid TEXT PRIMARY KEY, order_id TEXT, user_id TEXT, amount REAL, kind TEXT, created_at TEXT)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS zips (order_id TEXT NOT NULL, n INTEGER NOT NULL, data TEXT, PRIMARY KEY (order_id, n))"),
     db.prepare("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, user_id TEXT, email TEXT, name TEXT, package TEXT, price INTEGER, kind TEXT, details TEXT, pages TEXT, deadline TEXT, links TEXT, status TEXT, pay_link TEXT, note TEXT, created_at TEXT, updated_at TEXT)"),
   ]);
   await db.prepare("ALTER TABLE users ADD COLUMN signup_net TEXT DEFAULT ''").run().catch(() => {});
-  for (const c of ["pay_session TEXT DEFAULT ''", "pay_due TEXT DEFAULT ''", "progress INTEGER DEFAULT 0", "claimed TEXT DEFAULT ''", "preview_html TEXT DEFAULT ''", "zip_url TEXT DEFAULT ''", "paid_total REAL DEFAULT 0", "github TEXT DEFAULT ''", "addons TEXT DEFAULT ''", "wish TEXT DEFAULT ''", "msg_credits INTEGER DEFAULT 5", "live_url TEXT DEFAULT ''", "admin_hidden INTEGER DEFAULT 0", "user_hidden INTEGER DEFAULT 0", "promo TEXT DEFAULT ''", "price_before INTEGER DEFAULT 0", "preview_url TEXT DEFAULT ''", "updates TEXT DEFAULT '[]'", "plan TEXT DEFAULT ''", "first_off INTEGER DEFAULT 0"]) await db.prepare("ALTER TABLE orders ADD COLUMN " + c).run().catch(() => {});
+  for (const c of ["pay_session TEXT DEFAULT ''", "pay_due TEXT DEFAULT ''", "progress INTEGER DEFAULT 0", "claimed TEXT DEFAULT ''", "preview_html TEXT DEFAULT ''", "zip_url TEXT DEFAULT ''", "zip_name TEXT DEFAULT ''", "zip_size INTEGER DEFAULT 0", "zip_saved_at INTEGER DEFAULT 0", "zip_mailed INTEGER DEFAULT 0", "paid_total REAL DEFAULT 0", "github TEXT DEFAULT ''", "addons TEXT DEFAULT ''", "wish TEXT DEFAULT ''", "msg_credits INTEGER DEFAULT 5", "live_url TEXT DEFAULT ''", "admin_hidden INTEGER DEFAULT 0", "user_hidden INTEGER DEFAULT 0", "promo TEXT DEFAULT ''", "price_before INTEGER DEFAULT 0", "preview_url TEXT DEFAULT ''", "updates TEXT DEFAULT '[]'", "plan TEXT DEFAULT ''", "first_off INTEGER DEFAULT 0"]) await db.prepare("ALTER TABLE orders ADD COLUMN " + c).run().catch(() => {});
   // The first ready-made websites. Only added once: after that the owner edits them on the admin page.
   await db.prepare("ALTER TABLE listings ADD COLUMN includes TEXT DEFAULT ''").run().catch(() => {});
   await db.batch(READY_SEED.map(([id, title, blurb, image, demo, inc], i) =>
@@ -540,6 +609,7 @@ async function api(req, env, path) {
     const busy = await db.prepare("SELECT id FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled', 'in review') LIMIT 1").bind(u.id).first();
     if (busy) return json({ error: `You have a website in the works (${busy.id}). Finish or cancel it before deleting your account.` }, 400);
     await db.batch([
+      db.prepare("DELETE FROM zips WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)").bind(u.id),
       db.prepare("DELETE FROM orders WHERE user_id = ?").bind(u.id),
       db.prepare("DELETE FROM photos WHERE user_id = ?").bind(u.id),
       db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(u.id),
@@ -716,6 +786,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     await mail(env, env.OWNER_EMAIL, `${o.id}: ${u.name} paid $${paid.toFixed(2)}`, `${u.name} (${u.email}) paid $${paid.toFixed(2)} (${bill.label}) for ${o.id} by card.\n\n${bill.due === "deposit" ? "It's now set to \"building\". Time to start making it!" : left > 0 ? `$${left.toFixed(2)} is still left to pay.` : "It's fully paid and now complete, so it now shows in their Monitor tab. Add their live website address on the admin page so Monitor can check it."}\n\n${SITE}/admin.html`);
     if (next === "complete" && !o.github && !o.zip_url) await mail(env, env.OWNER_EMAIL, `${o.id} is paid but has no ZIP!`, `${u.name} (${u.email}) paid in full for ${o.id}, but there's no GitHub repo or ZIP link for it, so they can't download their website. Add it now on the admin page:\n\n${SITE}/admin.html`);
     await mail(env, u.email, `Payment received for ${o.id}`, `Hi ${u.name || "there"},\n\nWe got your payment of $${paid.toFixed(2)} (${bill.label}). Thank you!\n\n${bill.due === "deposit" ? "We're starting on your website now. You can watch the live preview on your account page." : left > 0 ? `$${left.toFixed(2)} is left to pay.` : "Your website is fully paid. Download it from your account page."}\n\n${SITE}/account.html\n\nNebulux Sites`);
+    if (next === "complete") await deliverZip(env, db, o.id);
     return json({ ok: true, status: next, left });
   }
 
@@ -782,14 +853,12 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
   // The finished website as a ZIP, straight from its GitHub repo (only once it's complete).
   if (path.startsWith("/api/zip/")) {
     const u = await currentUser(env, req); if (!u) return new Response("Please log in.", { status: 401 });
-    const o = await db.prepare("SELECT id, github, status, kind FROM orders WHERE id = ? AND user_id = ?").bind(clip(path.slice(9), 20), u.id).first();
-    if (!o || !o.github || o.status !== "complete") return new Response("Your website isn't ready to download yet.", { status: 404 });
-    const r = env.GITHUB_TOKEN
-      ? await fetch(`https://api.github.com/repos/${o.github}/zipball`, { headers: { authorization: "Bearer " + env.GITHUB_TOKEN, "user-agent": "nebulux-sites" } })
-      : await fetch(`https://codeload.github.com/${o.github}/zip/HEAD`, { headers: { "user-agent": "nebulux-sites" } });
-    if (!r.ok) return new Response("Couldn't get your website right now. Try again in a minute.", { status: 502 });
-    const name = (String(o.kind || "website").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "website") + "-" + o.id.toLowerCase() + ".zip";
-    return new Response(r.body, { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${name}"`, "cache-control": "no-store" } });
+    const o = await db.prepare("SELECT id, github, zip_url, zip_saved_at, status, kind FROM orders WHERE id = ? AND user_id = ?").bind(clip(path.slice(9), 20), u.id).first();
+    if (!o || o.status !== "complete" || (!o.github && !o.zip_url && !o.zip_saved_at)) return new Response("Your website isn't ready to download yet.", { status: 404 });
+    let bytes = o.zip_saved_at ? await loadZip(db, o.id) : null;
+    if (!bytes) { const got = await saveZip(env, db, o); bytes = got && got.bytes; }
+    if (!bytes) return new Response("Couldn't get your website right now. Try again in a minute.", { status: 502 });
+    return new Response(bytes, { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${zipName(o)}"`, "content-length": String(bytes.length), "cache-control": "no-store" } });
   }
   // Messages on an order: the customer and the owner talk about the website (changes, questions).
   if (path === "/api/messages") {
@@ -922,18 +991,22 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
   }
   if (path === "/api/order/remove" && req.method === "POST") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
-    await db.prepare("DELETE FROM orders WHERE id = ? AND user_id = ? AND (status = 'cancelled' OR (status = 'complete' AND admin_hidden = 1))").bind(clip(body.id, 20), u.id).run();
+    // Finished websites are never deleted: they move to Downloads, where the ZIP stays for good.
+    await db.prepare("DELETE FROM orders WHERE id = ? AND user_id = ? AND status = 'cancelled'").bind(clip(body.id, 20), u.id).run();
     await db.prepare("DELETE FROM photos WHERE order_id = ? AND user_id = ? AND NOT EXISTS (SELECT 1 FROM orders WHERE id = ?)").bind(clip(body.id, 20), u.id, clip(body.id, 20)).run();
     await db.prepare("UPDATE orders SET user_hidden = 1 WHERE id = ? AND user_id = ? AND status = 'complete'").bind(clip(body.id, 20), u.id).run();
     return json({ ok: true });
   }
   if (path === "/api/orders") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
-    const r = await db.prepare("SELECT (SELECT COUNT(*) FROM messages m WHERE m.order_id = orders.id AND m.sender != 'customer') AS team_msgs, (SELECT COUNT(*) FROM photos p WHERE p.order_id = orders.id) AS photos, id, package, plan, first_off, price, kind, details, pages, deadline, status, claimed, paid_total, addons, wish, pay_link, note, progress, preview_url, (length(preview_html) > 0 OR length(github) > 0) AS has_preview, CASE WHEN status != 'complete' THEN '' WHEN zip_url != '' THEN zip_url WHEN github != '' THEN '/api/zip/' || id ELSE '' END AS zip_url, updates, created_at, updated_at FROM orders WHERE user_id = ? AND user_hidden = 0 ORDER BY created_at DESC").bind(u.id).all();
+    const r = await db.prepare("SELECT (SELECT COUNT(*) FROM messages m WHERE m.order_id = orders.id AND m.sender != 'customer') AS team_msgs, (SELECT COUNT(*) FROM photos p WHERE p.order_id = orders.id) AS photos, id, package, plan, first_off, price, kind, details, pages, deadline, status, claimed, paid_total, addons, wish, pay_link, note, progress, preview_url, (length(preview_html) > 0 OR length(github) > 0) AS has_preview, CASE WHEN status != 'complete' THEN '' WHEN zip_saved_at > 0 OR zip_url != '' OR github != '' THEN '/api/zip/' || id ELSE '' END AS zip_url, updates, created_at, updated_at FROM orders WHERE user_id = ? AND user_hidden = 0 ORDER BY created_at DESC").bind(u.id).all();
     const orders = r.results || [];
     const deal = await firstDeal(db, u.id), first = deal.ok;
     for (const o of orders) { if (o.has_preview) o.preview_key = await previewKey(env, o.id); o.stage = stageOf(o); if (o.status === "awaiting approval") o.plans = planTotals(o.price, o.first_off); }
-    return json({ orders, first, firstEnds: deal.ends, firstOff: FIRST_OFF, stages: STAGES });
+    // Every website they bought, even ones removed from the dashboard: the ZIP stays downloadable for good.
+    const dl = await db.prepare("SELECT id, kind, zip_size, zip_saved_at, updated_at FROM orders WHERE user_id = ? AND status = 'complete' AND (zip_saved_at > 0 OR zip_url != '' OR github != '') ORDER BY updated_at DESC").bind(u.id).all();
+    const downloads = (dl.results || []).map((d) => ({ id: d.id, kind: d.kind, size: d.zip_size || 0, url: "/api/zip/" + d.id }));
+    return json({ orders, downloads, first, firstEnds: deal.ends, firstOff: FIRST_OFF, stages: STAGES });
   }
 
   // ---- admin (the owner, with the ADMIN_KEY secret) ----
@@ -1026,12 +1099,16 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
       const r = await db.prepare("SELECT sender, text, at FROM messages WHERE order_id = ? ORDER BY id LIMIT 300").bind(id).all();
       return json({ messages: r.results || [] });
     }
+    if (path === "/api/admin/zip" && req.method === "POST") {
+      const r = await deliverZip(env, db, clip(body.id, 20), { intro: "Here's the newest copy of your website.", subject: "Your website's ZIP file", fresh: true });
+      return json(r, r.ok ? 200 : 400);
+    }
     if (path === "/api/admin/archive" && req.method === "POST") {
       const id = clip(body.id, 20);
       const o = await db.prepare("SELECT status, user_hidden FROM orders WHERE id = ?").bind(id).first();
       if (!o || o.status !== "complete") return json({ error: "Only finished (complete) websites can be removed." }, 400);
-      if (o.user_hidden) await db.prepare("DELETE FROM orders WHERE id = ?").bind(id).run();
-      else await db.prepare("UPDATE orders SET admin_hidden = 1 WHERE id = ?").bind(id).run();
+      // Only hidden from this list: the customer can always download it again (it's never deleted).
+      await db.prepare("UPDATE orders SET admin_hidden = 1 WHERE id = ?").bind(id).run();
       if (env.AIDB) await env.AIDB.prepare("DELETE FROM site_orders WHERE id = ?").bind(id).run().catch(() => {});
       return json({ ok: true });
     }
@@ -1086,9 +1163,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
       if (zip && !/^https:\/\//.test(zip)) return json({ error: "The ZIP link has to start with https://" }, 400);
       if (zip) await db.prepare("UPDATE orders SET zip_url = ? WHERE id = ?").bind(clip(zip, 500), clip(body.id, 20)).run();
       // A paid-in-full order that was waiting for its ZIP: tell the customer it's ready now.
-      if (before && before.status === "complete" && !before.github && !before.zip_url && (zip || ghRepo(body.github || ""))) await mail(env, before.email, "Your website is ready to download!", `Hi ${before.name || "there"},\n\nYour ZIP file is ready. Download your website from your account page:\n${SITE}/account.html
-
-To put it online for free, go to nebuluxai.com, log in, open Website Designer, press New website, choose Upload ZIP and pick the file (best for one-page websites). For websites with several pages, use Cloudflare Pages (also free) or any other host. Then connect your domain.\n\nNebulux Sites`);
+      if (before && before.status === "complete" && !before.github && !before.zip_url && (zip || ghRepo(body.github || ""))) await deliverZip(env, db, clip(body.id, 20), { intro: "Your ZIP file is ready." });
       const prev = String(body.preview_url || "").trim();
       if (prev && !/^https:\/\//.test(prev)) return json({ error: "A preview link has to start with https://" }, 400);
       const old = await db.prepare("SELECT note, updates, status, email, name FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
@@ -1119,7 +1194,7 @@ Nebulux Sites`;
         if (status === "cancelled" && env.AIDB) await env.AIDB.prepare("DELETE FROM site_orders WHERE id = ?").bind(clip(body.id, 20)).run().catch(() => {});
         if (status === "building") await mail(env, old.email, "We started building your website", hi + "We got your payment and started building your website. You can watch the progress and a live preview on your account page." + see);
         if (status === "awaiting payment") await mail(env, old.email, "Your website is finished!", hi + "Your website is finished! Take a look at the preview, then pay the rest on the Billing page to get it." + "\n\nPay here: " + SITE + "/billing.html?id=" + encodeURIComponent(clip(body.id, 20)) + see);
-        if (status === "complete") await mail(env, old.email, "Thank you! Your website is all yours", hi + "We got your payment. Thank you! Your website is complete.\n\nDownload your website (a ZIP file) from your account page. To put it online for free, go to nebuluxai.com, log in, open Website Designer, press New website, choose Upload ZIP and pick the file (best for one-page websites). For websites with several pages, use Cloudflare Pages (also free) or any other host. Then connect your domain. Reply to this email if you get stuck." + see);
+        if (status === "complete") await deliverZip(env, db, clip(body.id, 20), { intro: "We got your payment. Thank you! Your website is complete.", subject: "Thank you! Your website is all yours" });
       }
       return json({ ok: true });
     }

@@ -101,12 +101,17 @@ async function load() {
         <div class="row" style="margin-top:8px"><input data-p="${esc(o.id)}" value="${o.price || ""}" placeholder="Price $" style="width:110px"><input data-l="${esc(o.id)}" value="${esc(o.pay_link)}" placeholder="Backup payment link" style="flex:1;min-width:200px"></div>
         <input data-z="${esc(o.id)}" value="${esc(o.zip_url)}" placeholder="Custom ZIP link (leave empty to use the GitHub repo)" style="margin-top:8px">
       </details>
-      ${o.status === "complete" ? `<button class="btn ghost" style="margin-top:8px;float:right" data-arch="${esc(o.id)}">Remove finished website</button>` : ""}
+      ${o.status === "complete" ? `<button class="btn ghost" style="margin-top:8px;float:right" data-arch="${esc(o.id)}">Remove finished website</button><button class="btn ghost" style="margin-top:8px;margin-right:8px;float:right" data-zipsend="${esc(o.id)}" title="Saves a new copy of the ZIP from the GitHub repo or ZIP link and emails it to the customer">Send ZIP again</button>` : ""}
       <button class="btn" style="margin-top:8px" data-save="${esc(o.id)}">Save</button> <span class="ok" data-ok="${esc(o.id)}"></span>
     </div>`).join("") || '<p class="muted">No orders yet.</p>');
     const quick = (id, status) => call("/api/admin/order", { id, status, price: document.querySelector(`[data-p="${id}"]`).value, pay_link: document.querySelector(`[data-l="${id}"]`).value, note: document.querySelector(`[data-n="${id}"]`).value, progress: document.querySelector(`[data-g="${id}"]`).value }).then((r) => { if (r.error) alert(r.error); else if (r.sent === "price") alert("Price sent. The customer has to accept it before they can pay the $5."); load(); });
+  document.querySelectorAll("[data-zipsend]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Save a new copy of this website's ZIP (from its GitHub repo or ZIP link) and email it to the customer? It replaces the copy on their dashboard.")) return;
+    b.disabled = true; const r = await call("/api/admin/zip", { id: b.dataset.zipsend }); b.disabled = false;
+    alert(r.ok ? "Sent. The customer has the new ZIP on their dashboard" + (r.attached ? " and attached to an email." : " and an email with the link (too big to attach).") : r.error || "Couldn't send it.");
+  }));
   document.querySelectorAll("[data-arch]").forEach((b) => (b.onclick = async () => {
-    if (!confirm("Remove this finished website from your list? The customer keeps it on their dashboard (with the download) until they remove it.")) return;
+    if (!confirm("Remove this finished website from your list? The customer can still download it from their dashboard any time.")) return;
     const r = await call("/api/admin/archive", { id: b.dataset.arch }); if (!r.ok) alert(r.error); load();
   }));
   const drawA = (id, list) => { const el = document.getElementById("aml-" + id); if (el) { el.innerHTML = list.length ? list.map((m) => `<div class="m ${m.sender === "owner" ? "me" : "them"}"><span>${esc(m.text)}</span><small>${m.sender === "owner" ? "You" : "Customer"} · ${new Date(m.at).toLocaleString()}</small></div>`).join("") : '<p class="muted">No messages yet.</p>'; el.scrollTop = el.scrollHeight; } };
