@@ -21,6 +21,13 @@ if (/nebuluxai\.com\/v1\/sites-help/.test(help)) assert(/Ask Nebula:.{0,120}Goog
 if (pages.some((h) => /fonts\.googleapis\.com|fonts\.gstatic\.com/.test(h))) assert(/load their fonts from Google Fonts/.test(privacy) && /Google Fonts for our fonts/.test(privacy), "Google Fonts: named while the pages load fonts from Google");
 if (/"\/api\/feedback"/.test(worker)) assert(/Feedback:/.test(privacy), "feedback (bug reports, feature requests) is listed");
 if (/"\/api\/review"/.test(worker)) assert(/Reviews:.{0,200}only after we approve it/.test(privacy), "reviews are listed, and shown only once approved");
+// FTC rule on consumer reviews (16 CFR 465): reviews can't be hidden for being negative, or bought.
+if (/"\/api\/review"/.test(worker)) {
+  assert(/We show honest reviews whatever their stars, good or bad\. We only leave one out if it's spam, rude or hateful, shares someone's private details, or isn't about our work\./.test(legal), "the Terms say honest reviews are shown whatever their stars");
+  assert(/We never pay or give anything for reviews/.test(legal), "and that reviews aren't paid for");
+  assert(!/\breviews?\b[^\n]{0,120}(promo|discount|credit|reward)|(promo|discount|credit|reward)[^\n]{0,120}\breviews?\b/i.test(worker.replace(/Promo codes can't be used on this order now/g, "")), "nothing in the code rewards a review");
+  assert(/Approve every honest review, low stars too/.test(readFileSync(new URL("../public/admin.html", import.meta.url), "utf8")), "the admin page reminds the owner to approve honest low-star reviews");
+}
 if (/"\/api\/hit"/.test(worker)) assert(/Page visits:/.test(privacy), "page-visit counts are listed");
 assert(/Messages:/.test(privacy), "order messages are listed");
 assert(/Resend for email/.test(privacy) && /Cloudflare for hosting/.test(privacy), "hosting and email providers are named");
