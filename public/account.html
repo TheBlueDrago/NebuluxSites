@@ -608,7 +608,7 @@ async function start() {
 }
 const gq = new URLSearchParams(location.search).get("google");
 const cq = new URLSearchParams(location.search).get("code");
-if (gq) setTimeout(() => { $("authErr").textContent = gq === "off" ? "Google sign-in isn't turned on yet. Use email for now." : "Google sign-in didn't work. Please try again."; }, 300);
+if (gq) setTimeout(() => { $("authErr").textContent = gq === "off" ? "Google sign-in isn't turned on yet. Use email for now." : gq === "banned" ? "This email can't be used on Nebulux Sites. If you think this is a mistake, contact support@nebuluxai.com." : "Google sign-in didn't work. Please try again."; }, 300);
 keepDraft();
 start().catch(() => { const b = $("boot"); if (b) b.innerHTML = `<div class="dorb"></div><p class="muted">${NETERR()}</p><button class="btn" style="margin-top:14px" onclick="location.reload()">Try again</button>`; });
 </script>

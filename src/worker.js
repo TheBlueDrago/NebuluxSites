@@ -328,6 +328,15 @@ async function logAct(env, req, kind, u, extra = "") {
   } catch {}
 }
 const userById = (env, id) => env.DB.prepare("SELECT id, email, name FROM users WHERE id = ?").bind(id).first();
+// Emails the owner banned (owner 2026-12-23): they can't sign up, log in, get a code or use Google sign-in, and a
+// session they already had stops working. The list is the banned_emails table (email, at), added to by the owner.
+async function emailBanned(db, email) {
+  const e = String(email || "").trim().toLowerCase();
+  if (!e) return false;
+  const r = await db.prepare("SELECT 1 AS b FROM banned_emails WHERE email = ?").bind(e).first().catch(() => null);
+  return !!r;
+}
+const BANNED = { error: "This email can't be used on Nebulux Sites. If you think this is a mistake, contact support@nebuluxai.com." };
 
 // ---- ready-made websites: sites the owner already built, for sale ----
 // Buying starts with a request (an order with package "readymade"); the owner accepts it, then they pay as usual.
@@ -427,7 +436,8 @@ async function currentUser(env, req) {
   const t = cookie(req, "ns_session"); if (!t) return null;
   const s = await env.DB.prepare("SELECT user_id, expires FROM sessions WHERE token_hash = ?").bind(await sha(t)).first();
   if (!s || s.expires < Date.now()) return null;
-  return env.DB.prepare("SELECT id, email, name FROM users WHERE id = ?").bind(s.user_id).first();
+  const u = await env.DB.prepare("SELECT id, email, name FROM users WHERE id = ?").bind(s.user_id).first();
+  return u && (await emailBanned(env.DB, u.email)) ? null : u;
 }
 async function trustedFor(env, req, userId) {
   const t = cookie(req, "ns_trust2"); if (!t) return false;
@@ -495,6 +505,7 @@ async function api(req, env, path) {
     const info = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { authorization: "Bearer " + tok.access_token } }).then((r) => r.json()).catch(() => ({}));
     if (!info.email || !info.email_verified) return bad;
     const email = String(info.email).toLowerCase();
+    if (await emailBanned(db, email)) return new Response(null, { status: 302, headers: { location: origin + "/account.html?google=banned", "set-cookie": setCookie("ns_gstate", "", 0) } });
     let user = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
     if (!user) { user = { id: randomHex(12) }; await db.prepare("INSERT INTO users (id, email, name, pw_hash, pw_salt, verified, created_at, signup_net) VALUES (?, ?, ?, '', '', 1, ?, ?)").bind(user.id, email, clip(info.name || email.split("@")[0], 60), new Date().toISOString(), "").run(); await logAct(env, req, "signup", await userById(env, user.id), "with Google"); }
     else await db.prepare("UPDATE users SET verified = 1 WHERE id = ?").bind(user.id).run();
@@ -515,6 +526,7 @@ async function api(req, env, path) {
     if (!(await turnstileOk(env, req, body.turnstile_token))) return json(ROBOT, 400);
     const email = cleanEmail(body.email), pw = String(body.password || ""), name = clip(body.name, 80).trim();
     if (!validEmail(email)) return json({ error: "Enter a real email address." }, 400);
+    if (await emailBanned(db, email)) return json(BANNED, 403);
     if (badPw(pw)) return json({ error: badPw(pw) }, 400);
     if (!name) return json({ error: "Tell us your name." }, 400);
     const existing = await db.prepare("SELECT id, verified FROM users WHERE email = ?").bind(email).first();
@@ -528,6 +540,7 @@ async function api(req, env, path) {
   if (path === "/api/login" && req.method === "POST") {
     const email = cleanEmail(body.email);
     if (!(await allow("login:" + ip, 30, 900)) || !(await allow("login:" + email, 10, 900))) return json({ error: "Too many tries. Please wait 15 minutes." }, 429);
+    if (await emailBanned(db, email)) return json(BANNED, 403);
     const u = await db.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
     if (u && !u.pw_hash) return json({ error: "This account uses Google. Press Continue with Google." }, 400);
     if (!u || String(body.password || "").length > 200 || !(await sameText(await hashPassword(String(body.password || ""), u.pw_salt), u.pw_hash))) {
@@ -542,6 +555,7 @@ async function api(req, env, path) {
   if (path === "/api/verify" && req.method === "POST") {
     const email = cleanEmail(body.email);
     if (!(await allow("verify:" + ip, 30, 900))) return json({ error: "Too many tries. Please wait 15 minutes." }, 429);
+    if (await emailBanned(db, email)) return json(BANNED, 403);
     const c = await db.prepare("SELECT * FROM codes WHERE email = ?").bind(email).first();
     if (!c || c.expires < Date.now() || c.tries >= 5) return json({ error: "That code has expired. Send a new one." }, 400);
     // Each guess uses up one of the 5 tries before it's checked, so guesses sent all at once can't get extra tries.
@@ -562,7 +576,7 @@ async function api(req, env, path) {
     const email = cleanEmail(body.email);
     if (!(await allow("resend:" + email, 4, 3600))) return json({ error: "Too many codes. Please wait a while." }, 429);
     const u = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-    if (u) await sendCode(env, email);
+    if (u && !(await emailBanned(db, email))) await sendCode(env, email);
     return json({ ok: true });
   }
   // Forgot password: an emailed code, then a new password. Every device is signed out after.
@@ -572,12 +586,13 @@ async function api(req, env, path) {
     if (!(await allow("reset:" + ip, 10, 3600)) || !(await allow("reset:" + email, 4, 3600))) return json({ error: "Too many tries. Please wait a while." }, 429);
     if (!(await turnstileOk(env, req, body.turnstile_token))) return json(ROBOT, 400);
     const u = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-    if (u) await sendCode(env, email).catch(() => {});
+    if (u && !(await emailBanned(db, email))) await sendCode(env, email).catch(() => {});
     return json({ ok: true });
   }
   if (path === "/api/reset/finish" && req.method === "POST") {
     const email = cleanEmail(body.email), pw = String(body.password || "");
     if (!(await allow("verify:" + ip, 30, 900))) return json({ error: "Too many tries. Please wait 15 minutes." }, 429);
+    if (await emailBanned(db, email)) return json(BANNED, 403);
     if (badPw(pw)) return json({ error: badPw(pw) }, 400);
     const c = await db.prepare("SELECT * FROM codes WHERE email = ?").bind(email).first();
     if (!c || c.expires < Date.now() || c.tries >= 5) return json({ error: "That code has expired. Send a new one." }, 400);
