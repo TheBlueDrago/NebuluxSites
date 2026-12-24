@@ -17,7 +17,7 @@ const pages = readdirSync(new URL("../public/", import.meta.url)).filter((n) => 
 
 // ---- who gets what ----
 assert(privacy.length > 500, "found the Privacy Policy section");
-if (/nebuluxai\.com\/v1\/sites-help/.test(help)) assert(/Ask Nebula:.{0,120}Google's Gemini AI/.test(privacy) && /don't put private details/.test(privacy), "Ask Nebula: the Privacy Policy says questions go to Google's Gemini (free plan, may be reviewed)");
+if (/nebuluxai\.com\/v1\/sites-help/.test(help)) assert(/Ask Nebula:.{0,160}Google Gemini, or Cloudflare's AI when Gemini is busy/.test(privacy) && /don't put private details/.test(privacy) && /Google Gemini \(or Cloudflare's AI when Gemini is busy\) for Ask Nebula/.test(privacy), "Ask Nebula: the Privacy Policy says questions go to Google Gemini, or Cloudflare's AI when Gemini is busy (free plan, may be reviewed)");
 if (pages.some((h) => /fonts\.googleapis\.com|fonts\.gstatic\.com/.test(h))) assert(/load their fonts from Google Fonts/.test(privacy) && /Google Fonts for our fonts/.test(privacy), "Google Fonts: named while the pages load fonts from Google");
 if (/"\/api\/feedback"/.test(worker)) assert(/Feedback:/.test(privacy), "feedback (bug reports, feature requests) is listed");
 if (/"\/api\/review"/.test(worker)) assert(/Reviews:.{0,200}only after we approve it/.test(privacy), "reviews are listed, and shown only once approved");
@@ -42,6 +42,30 @@ if (off && off[1] === "false") {
 const deal = /const FIRST_OFF = (\d+), FIRST_DAYS = (\d+);/.exec(worker);
 assert(deal, "found the new-account deal in src/worker.js");
 if (deal) assert(new RegExp(`within ${deal[2]} days of making your account, we take ${deal[1]}% off`).test(text), `the Terms describe the deal the code gives (${deal[1]}% off, first ${deal[2]} days)`);
+
+// ---- getting the website: weekly plans from the day it's finished (Vidish 2026-12-23), like the code ----
+const terms = text.slice(text.indexOf("Terms of Service Nebulux Sites"), text.indexOf("User Agreement When you make"));
+const everywhere = [["legal.html", text], ...["index.html", "account.html", "billing.html", "help.js", "ready.html", "admin.html"].map((n) => [n, read("public/" + n)])];
+assert(terms.length > 3000 && /3 weeks or 5 weeks: you get your website as soon as it's finished, before it's fully paid\./.test(terms) && /you keep being charged, one payment each week, until the full price is paid/.test(terms), "the Terms: weekly payers get their website when it's finished, and keep being charged until the full price is paid");
+assert(/One payment: when your website is finished, you pay the rest, and you get your website as soon as it's paid/.test(terms), "the Terms: one payment gets it once it's paid");
+for (const [n, t] of everywhere) assert(!/hold your website|when it is fully paid|ZIP when it's fully paid|get the ZIP when it's fully paid|ZIP comes when it is all paid/i.test(t), n + " doesn't say a weekly website is held until it's fully paid");
+{
+  const d = terms.slice(terms.indexOf("3. Delivery, timing and priority"), terms.indexOf("4. Changes"));
+  assert(/dashboard as a ZIP file, and email it to you/.test(d) && /download it again any time/.test(d) && /for as long as you have your account/.test(d), "the Terms' delivery section promises the ZIP on the dashboard and by email, to download again any time");
+  assert(/Your finished website:.{0,400}download it again from your dashboard any time/.test(privacy), "and the Privacy Policy says the same");
+}
+assert(/export const canHaveZip = [^\n]*paysWeekly\(o\) && o\.status === "awaiting payment"/.test(worker) && !/status !== "complete"\) return \{ ok: false/.test(worker), "the code sends a weekly website when it's finished");
+assert(/Refunds cover the part you didn't get\./.test(terms) && /we refund what you paid for the part we didn't deliver/.test(terms) && !/Other payments for work already done aren't refundable/.test(terms), "the Terms: refunds cover the part that wasn't delivered");
+
+// ---- who owns it, and copyright complaints ----
+assert(/you own the website we made for you/.test(terms) && /You don't own those parts: you can use them under their own licenses/.test(terms) && !/is yours to use\./.test(terms), "the Terms: they own the website, except parts that belong to others under their own licenses");
+assert(/12\. Copyright complaints/.test(terms) && /copies your work without permission, email us at support@nebuluxai\.com/.test(terms) && /under penalty of perjury/.test(terms), "the Terms say how to send a copyright complaint, to support@nebuluxai.com");
+
+// ---- how long a banned email is kept ----
+{
+  const days = /export const BAN_DAYS = (\d+);/.exec(worker);
+  assert(days && +days[1] === 365 && /blocked list for 12 months/.test(privacy) && /DELETE FROM banned_emails WHERE at <= \?/.test(worker), "a banned email is kept for 12 months, as the Privacy Policy says, and then deleted");
+}
 
 // ---- nothing that no longer exists ----
 assert(!/Monthly plans/i.test(text) && !/1–2 weeks, 2–3 weeks or about 1 month/.test(text), "no monthly plans or old plan times are promised");

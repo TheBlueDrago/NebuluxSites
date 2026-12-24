@@ -78,7 +78,8 @@ assert(pl && pl.onetime.total === 1450 && pl.weeks3.total === 1475 && pl.weeks5.
 assert(st === 200 && crow().status === "awaiting deposit" && crow().price === 1500 && db.raw.prepare("SELECT plan FROM orders WHERE id = ?").get(cid).plan === "weeks5", "the customer picks 5 weeks and accepts: the price becomes $1500");
 [st, r] = await call("/api/billing?id=" + cid, null, { token: "bo-token" });
 assert(r.amount === 5, "and now the $5 starting fee is due");
-assert(mails.some((m) => m.to.includes("owner@known.com") && /accepted/.test(m.subject) && /5 weeks/.test(m.text)) && mails.some((m) => m.to.includes("bo@known.com") && /billing/.test(m.text)), "both sides are told, with the plan");
+assert(mails.some((m) => m.to.includes("owner@known.com") && /accepted/.test(m.subject) && /5 weeks/.test(m.text)) && mails.some((m) => m.to.includes("bo@known.com") && /5 weeks/.test(m.text) && /as soon as it's finished/.test(m.text)), "both sides are told, with the plan");
+assert(mails.some((m) => m.to.includes("bo@known.com") && /Payments are turned off for now, so there's nothing to pay yet/.test(m.text) && !/billing\.html/.test(m.text)), "while payments are off, the email doesn't ask for the $5 or link to a payment");
 // once it's finished, it's paid a week at a time
 db.raw.prepare("UPDATE orders SET status = 'awaiting payment', paid_total = 5 WHERE id = ?").run(cid);
 [st, r] = await call("/api/billing?id=" + cid, null, { token: "bo-token" });

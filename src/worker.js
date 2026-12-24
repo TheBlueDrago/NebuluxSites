@@ -51,8 +51,8 @@ const DEPOSIT = 5;
 // How a Custom price can be paid, once the owner has set it. Paying over weeks costs a little more, never more than
 // $50 extra: 3 weeks adds 10% (at most $25), 5 weeks adds 20% (at most $50). So a $250 website is $275 over 3 weeks
 // and $300 over 5 weeks. The plan also sets the priority: one time first, then 3 weeks, then 5 weeks.
-// Weekly plans are paid a week at a time once the website is finished, and the ZIP comes only when it's paid in full,
-// so there is nothing to cancel and no way to pay one week and keep the website.
+// Weekly plans are paid a week at a time once the website is finished. The customer gets the ZIP the day it's finished
+// (owner 2026-12-23) and goes on paying, one payment each week, until the full price is paid. A plan can't be cancelled.
 export const PAY_PLANS = {
   onetime: { name: "One time", weeks: 1, rank: 0, pct: 0, cap: 0, priority: "Top priority", blurb: "Pay once. Your website goes first in line." },
   weeks3: { name: "3 weeks", weeks: 3, rank: 1, pct: 10, cap: 25, priority: "Faster priority", blurb: "Three weekly payments. We start after every one-time website." },
@@ -84,20 +84,29 @@ export function quoteFor(pkgId, addonIds = [], first = false) {
   const total = pkg.price - off + extras, months = id === "monthly5" ? 5 : id === "monthly3" ? 3 : 1;
   return { package: id, name: pkg.name, addons, plan: pkg.price, off, extras, total, deposit: Math.min(DEPOSIT, total), rest: Math.max(0, total - DEPOSIT), months, time: pkg.time, priority: pkg.priority };
 }
+// Who gets the website's ZIP, and when (owner 2026-12-23). One payment: once the full price is paid ("complete").
+// Weekly plans: as soon as the website is finished ("awaiting payment"). Once it was sent, it always stays
+// downloadable. ZIP_SQL is the same rule for database searches.
+export const paysWeekly = (o) => !!(o && PAY_PLANS[o.plan] && PAY_PLANS[o.plan].weeks > 1);
+export const canHaveZip = (o) => !!o && o.status !== "cancelled" && (o.status === "complete" || !!o.zip_mailed || (paysWeekly(o) && o.status === "awaiting payment"));
+const WEEKLY_PLANS = Object.keys(PAY_PLANS).filter((k) => PAY_PLANS[k].weeks > 1).map((k) => "'" + k + "'").join(", ");
+const ZIP_SQL = `(status != 'cancelled' AND (status = 'complete' OR zip_mailed = 1 OR (status = 'awaiting payment' AND plan IN (${WEEKLY_PLANS}))))`;
 // Where an order is, in the four steps the customer sees: 1 requested, 2 in progress, 3 preview ready, 4 delivered
-// (0 = cancelled). "Preview ready" means there is something to look at: a preview while it's being built, or it's finished and waiting for the last payment.
+// (0 = cancelled). "Preview ready" means there is something to look at: a preview while it's being built, or it's
+// finished and waiting for the rest of the price. A weekly plan's website is delivered as soon as it's finished.
 export const STAGES = ["Requested", "In progress", "Preview ready", "Delivered"];
 export function stageOf(o) {
   const st = o && o.status;
   if (st === "cancelled") return 0;
   if (st === "complete") return 4;
-  if (st === "awaiting payment") return 3;
+  if (st === "awaiting payment") return paysWeekly(o) ? 4 : 3;
   if (st === "building") return o.has_preview || o.preview_url ? 3 : 2;
   return 1;
 }
 // The order flow: in review -> (you accept) awaiting deposit -> (they pay $5) building ->
 // (you finish) awaiting payment -> complete. Customers get an email when you accept and when
-// it's finished; you get an email for every new request and every "I've paid".
+// it's finished; you get an email for every new request and every "I've paid". On a weekly plan the
+// website's ZIP goes to the customer at "awaiting payment", and it's "complete" once every week is paid.
 // Custom plan only: in review -> (you set the price and accept) awaiting approval -> (they accept the price) awaiting deposit -> as above.
 const STATUSES = ["in review", "awaiting approval", "awaiting deposit", "building", "awaiting payment", "complete", "cancelled"];
 const SITE = "https://nebuluxsites.thebluedragonstriker.workers.dev";
@@ -186,10 +195,11 @@ async function loadZip(db, id) {
 }
 const PUT_ONLINE = "To put it online for free, go to nebuluxai.com, log in, open Website Designer, press New website, choose Upload ZIP and pick the file (best for one-page websites). For websites with several pages, use Cloudflare Pages (also free) or any other host. Then connect your domain. Reply to this email if you get stuck.";
 // Saves the ZIP (unless it's saved already and no fresh copy is asked for) and emails it to the customer:
-// attached when it's small enough, and always with the dashboard link where it stays for good.
-async function deliverZip(env, db, id, { intro = "", subject = "Your website is ready to download!", fresh = false } = {}) {
-  const o = await db.prepare("SELECT id, kind, status, github, zip_url, zip_saved_at, zip_mailed, email, name FROM orders WHERE id = ?").bind(id).first();
-  if (!o || o.status !== "complete") return { ok: false, error: "Only finished (complete) websites have a ZIP." };
+// attached when it's small enough, and always with the dashboard link where it stays until they delete their account.
+// after: something to add below it (a weekly plan's payments).
+async function deliverZip(env, db, id, { intro = "", subject = "Your website is ready to download!", fresh = false, after = "" } = {}) {
+  const o = await db.prepare("SELECT id, kind, status, plan, github, zip_url, zip_saved_at, zip_mailed, email, name FROM orders WHERE id = ?").bind(id).first();
+  if (!canHaveZip(o)) return { ok: false, error: "This website can't be sent yet: a weekly plan gets its ZIP when the website is finished, one payment gets it when it's fully paid." };
   if (!o.github && !o.zip_url && !o.zip_saved_at) return { ok: false, error: "Connect the website's GitHub repo (or add a ZIP link) first." };
   if (o.zip_mailed && !fresh) return { ok: true, already: true };
   let bytes = null, got = null;
@@ -200,7 +210,7 @@ async function deliverZip(env, db, id, { intro = "", subject = "Your website is 
   if (!bytes && o.zip_saved_at) bytes = await loadZip(db, o.id);
   if (!bytes) await mail(env, env.OWNER_EMAIL, `Couldn't save the ZIP for ${o.id}`, `${why} ${o.name || "The customer"} (${o.email}) can't download their website until it's fixed. Fix the repo or link, then press Send ZIP again on the admin page:\n\n${SITE}/admin.html`);
   const name = zipName(o), attach = !!bytes && bytes.length <= ZIP_MAIL_MAX;
-  const text = `Hi ${o.name || "there"},\n\n${intro ? intro + "\n\n" : ""}${attach ? `Your website is attached to this email as a ZIP file (${name}).` : bytes ? "Your website's ZIP file is too big to attach to an email, so download it from your dashboard." : "Your website's ZIP file will be on your dashboard. We'll email you as soon as it's ready."}\n\nIt stays on your dashboard for good, so you can download it again any time:\n${SITE}/account.html\n\n${PUT_ONLINE}\n\nNebulux Sites`;
+  const text = `Hi ${o.name || "there"},\n\n${intro ? intro + "\n\n" : ""}${attach ? `Your website is attached to this email as a ZIP file (${name}).` : bytes ? "Your website's ZIP file is too big to attach to an email, so download it from your dashboard." : "Your website's ZIP file will be on your dashboard. We'll email you as soon as it's ready."}\n\nIt stays on your dashboard, so you can download it again any time:\n${SITE}/account.html\n\n${after ? after + "\n\n" : ""}${PUT_ONLINE}\n\nNebulux Sites`;
   if (env.RESEND_API_KEY && o.email) await resend(env, { to: [o.email], subject, text, html: mailHtml(subject, text), ...(attach ? { attachments: [{ filename: name, content: b64(bytes) }] } : {}) });
   if (bytes) await db.prepare("UPDATE orders SET zip_mailed = 1 WHERE id = ?").bind(o.id).run();
   return { ok: !!bytes, saved: !!bytes, attached: attach, size: bytes ? bytes.length : 0, error: bytes ? "" : "Couldn't get the ZIP from the GitHub repo or ZIP link." };
@@ -247,6 +257,19 @@ function billFor(o) {
     return { due: "rest" + Math.round(paid), amount: n ? Math.min(n, left) : left, label: n ? lab : "the rest of the price", paid, left };
   }
   return { due: "", amount: 0, label: "", paid, left };
+}
+
+// Emails only ask for money while payments are open. While they're off, they say there's nothing to pay yet: the
+// Terms promise that no payment link is sent.
+const NO_PAY_YET = "Payments are turned off for now, so there's nothing to pay yet. We'll email you when you can pay on our website, and we'll never ask you to pay any other way.";
+const payPart = (id, ask) => PAYMENTS_ON ? `${ask}\n\nPay here: ${SITE}/billing.html?id=${encodeURIComponent(id)}` : NO_PAY_YET;
+// A weekly plan's payments, in words: what's due now, what's left, and that they go on until it's all paid.
+const usd = (n) => "$" + Number(n || 0).toFixed(2).replace(/\.00$/, "");
+function weeklyPart(o) {
+  const b = billFor({ ...o, status: "awaiting payment" });
+  if (!(b.left > 0)) return "";
+  const after = Math.max(0, b.left - b.amount);
+  return `${PAYMENTS_ON ? "Your weekly payments start now and go on" : "Your weekly payments start once payments open, and go on"}, one each week, until the full price of ${usd(o.price)} is paid. ` + payPart(o.id, `This week's payment is ${usd(b.amount)}${after > 0 ? `, and ${usd(after)} is left after it` : ", the last one"}.`);
 }
 
 // The website being built lives in a GitHub repo ("owner/repo"); the live preview and the ZIP come
@@ -330,10 +353,12 @@ async function logAct(env, req, kind, u, extra = "") {
 const userById = (env, id) => env.DB.prepare("SELECT id, email, name FROM users WHERE id = ?").bind(id).first();
 // Emails the owner banned (owner 2026-12-23): they can't sign up, log in, get a code or use Google sign-in, and a
 // session they already had stops working. The list is the banned_emails table (email, at), added to by the owner.
+// A ban lasts 12 months, as the Privacy Policy says; then the email comes off the list (ensure() deletes it).
+export const BAN_DAYS = 365;
 async function emailBanned(db, email) {
   const e = String(email || "").trim().toLowerCase();
   if (!e) return false;
-  const r = await db.prepare("SELECT 1 AS b FROM banned_emails WHERE email = ?").bind(e).first().catch(() => null);
+  const r = await db.prepare("SELECT 1 AS b FROM banned_emails WHERE email = ? AND at > ?").bind(e, Date.now() - BAN_DAYS * 86400000).first().catch(() => null);
   return !!r;
 }
 const BANNED = { error: "This email can't be used on Nebulux Sites. If you think this is a mistake, contact support@nebuluxai.com." };
@@ -371,8 +396,10 @@ async function ensure(db) {
     db.prepare("CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, email TEXT, name TEXT, page TEXT, at TEXT)"),
     db.prepare("CREATE TABLE IF NOT EXISTS payments (ppid TEXT PRIMARY KEY, order_id TEXT, user_id TEXT, amount REAL, kind TEXT, created_at TEXT)"),
     db.prepare("CREATE TABLE IF NOT EXISTS zips (order_id TEXT NOT NULL, n INTEGER NOT NULL, data TEXT, PRIMARY KEY (order_id, n))"),
+    db.prepare("CREATE TABLE IF NOT EXISTS banned_emails (email TEXT PRIMARY KEY, at INTEGER NOT NULL)"),
     db.prepare("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, user_id TEXT, email TEXT, name TEXT, package TEXT, price INTEGER, kind TEXT, details TEXT, pages TEXT, deadline TEXT, links TEXT, status TEXT, pay_link TEXT, note TEXT, created_at TEXT, updated_at TEXT)"),
   ]);
+  await db.prepare("DELETE FROM banned_emails WHERE at <= ?").bind(Date.now() - BAN_DAYS * 86400000).run().catch(() => {});
   await db.prepare("ALTER TABLE users ADD COLUMN signup_net TEXT DEFAULT ''").run().catch(() => {});
   for (const c of ["pay_session TEXT DEFAULT ''", "pay_due TEXT DEFAULT ''", "progress INTEGER DEFAULT 0", "claimed TEXT DEFAULT ''", "preview_html TEXT DEFAULT ''", "zip_url TEXT DEFAULT ''", "zip_name TEXT DEFAULT ''", "zip_size INTEGER DEFAULT 0", "zip_saved_at INTEGER DEFAULT 0", "zip_mailed INTEGER DEFAULT 0", "paid_total REAL DEFAULT 0", "github TEXT DEFAULT ''", "addons TEXT DEFAULT ''", "wish TEXT DEFAULT ''", "msg_credits INTEGER DEFAULT 5", "live_url TEXT DEFAULT ''", "admin_hidden INTEGER DEFAULT 0", "user_hidden INTEGER DEFAULT 0", "promo TEXT DEFAULT ''", "price_before INTEGER DEFAULT 0", "preview_url TEXT DEFAULT ''", "updates TEXT DEFAULT '[]'", "plan TEXT DEFAULT ''", "first_off INTEGER DEFAULT 0"]) await db.prepare("ALTER TABLE orders ADD COLUMN " + c).run().catch(() => {});
   // The first ready-made websites. Only added once: after that the owner edits them on the admin page.
@@ -475,7 +502,7 @@ async function api(req, env, path) {
   }
   if (path === "/api/review" && req.method === "POST") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
-    const o = await db.prepare("SELECT id, kind FROM orders WHERE id = ? AND user_id = ? AND status = 'complete'").bind(clip(body.id, 20), u.id).first();
+    const o = await db.prepare("SELECT id, kind FROM orders WHERE id = ? AND user_id = ? AND " + ZIP_SQL).bind(clip(body.id, 20), u.id).first();
     if (!o) return json({ error: "You can review a website once it's finished." }, 400);
     if (!(await allow("review:" + u.id, 5, 3600))) return json({ error: "You've sent a few reviews already. Please wait a bit." }, 429);
     const stars = Math.max(1, Math.min(5, Math.round(+body.stars || 0)));
@@ -623,11 +650,17 @@ async function api(req, env, path) {
   if (path === "/api/account/delete" && req.method === "POST") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
     if (cleanEmail(body.email) !== u.email) return json({ error: "Type your email exactly to confirm." }, 400);
-    await logAct(env, req, "deleted", u);
-    const busy = await db.prepare("SELECT id FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled', 'in review') LIMIT 1").bind(u.id).first();
-    if (busy) return json({ error: `You have a website in the works (${busy.id}). Finish or cancel it before deleting your account.` }, 400);
+    const busy = await db.prepare("SELECT id, status, price, paid_total FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled', 'in review') LIMIT 1").bind(u.id).first();
+    if (busy) return json({ error: busy.status === "awaiting payment" ? `${usd(Math.max(0, (busy.price || 0) - (busy.paid_total || 0)))} is still left to pay for your website (${busy.id}). You can delete your account once it's fully paid. Questions? Email support@nebuluxai.com.` : `You have a website in the works (${busy.id}). You can delete your account once it's finished and paid, or email support@nebuluxai.com to stop it.` }, 400);
+    // Everything about them goes. Only what was paid and when is kept, for our records (the Privacy Policy says so).
     await db.batch([
       db.prepare("DELETE FROM zips WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)").bind(u.id),
+      db.prepare("DELETE FROM messages WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)").bind(u.id),
+      db.prepare("DELETE FROM upgrades WHERE user_id = ?").bind(u.id),
+      db.prepare("DELETE FROM reviews WHERE user_id = ?").bind(u.id),
+      db.prepare("DELETE FROM feedback WHERE email = ?").bind(u.email),
+      db.prepare("DELETE FROM waitlist WHERE email = ?").bind(u.email),
+      db.prepare("DELETE FROM activity WHERE user_id = ? OR email = ?").bind(u.id, u.email),
       db.prepare("DELETE FROM orders WHERE user_id = ?").bind(u.id),
       db.prepare("DELETE FROM photos WHERE user_id = ?").bind(u.id),
       db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(u.id),
@@ -636,6 +669,8 @@ async function api(req, env, path) {
       db.prepare("DELETE FROM users WHERE id = ?").bind(u.id),
     ]);
     if (env.AIDB) await env.AIDB.prepare("DELETE FROM site_orders WHERE email = ?").bind(u.email).run().catch(() => {});
+    // the owner's activity list says that an account was deleted, not whose
+    await db.prepare("INSERT INTO activity (at, kind, user_id, email, name, ip, place, device, extra) VALUES (?, 'deleted', '', '', '', '', '', '', '')").bind(new Date().toISOString()).run().catch(() => {});
     // one last email, so an account is never deleted without its owner knowing
     await mail(env, u.email, "Your Nebulux Sites account was deleted", `Hi ${u.name || "there"},\n\nYour Nebulux Sites account and your orders were deleted, as you asked. You won't get any more emails from us.\n\nIf you didn't ask for this, reply to this email right away.`).catch(() => {});
     return json({ ok: true }, 200, { "set-cookie": setCookie("ns_session", "", 0) });
@@ -658,16 +693,18 @@ async function api(req, env, path) {
     if (!(await allow("export:" + u.id, 6, 3600))) return json({ error: "You've downloaded your data a few times just now. Try again in an hour." }, 429);
     const all = (sql, ...b) => db.prepare(sql).bind(...b).all().then((r) => r.results || []).catch(() => []);
     const row = await db.prepare("SELECT email, name, created_at FROM users WHERE id = ?").bind(u.id).first();
-    const [orders, messages, upgradesList, reviewsList, payments, photos] = await Promise.all([
+    const [orders, messages, upgradesList, reviewsList, payments, photos, feedback, activity] = await Promise.all([
       all("SELECT id, package, price, kind, details, pages, deadline, links, addons, status, progress, paid_total, created_at, updated_at FROM orders WHERE user_id = ?", u.id),
       all("SELECT m.order_id, m.sender, m.text, m.at FROM messages m JOIN orders o ON o.id = m.order_id WHERE o.user_id = ? ORDER BY m.id", u.id),
       all("SELECT order_id, text, status, price, at FROM upgrades WHERE user_id = ?", u.id),
       all("SELECT order_id, business, stars, text, at FROM reviews WHERE user_id = ?", u.id),
       all("SELECT order_id, amount, kind, created_at FROM payments WHERE user_id = ?", u.id),
       all("SELECT order_id, type, size, at FROM photos WHERE user_id = ?", u.id),
+      all("SELECT kind, text, page, at FROM feedback WHERE email = ?", u.email),
+      all("SELECT at, kind, place, device, ip, extra FROM activity WHERE user_id = ? ORDER BY id DESC", u.id),
     ]);
     await logAct(env, req, "exported data", u);
-    const file = { about: "Everything Nebulux Sites keeps about your account. Card details are never stored by us (Stripe handles payments).", exported_at: new Date().toISOString(), account: row || { email: u.email, name: u.name }, requests: orders, messages, update_requests: upgradesList, reviews: reviewsList, payments, photos_you_uploaded: photos };
+    const file = { about: "Everything Nebulux Sites keeps about your account. Card details are never stored by us (Stripe handles payments).", exported_at: new Date().toISOString(), account: row || { email: u.email, name: u.name }, requests: orders, messages, update_requests: upgradesList, reviews: reviewsList, payments, photos_you_uploaded: photos, bug_reports_and_ideas: feedback, account_activity: activity };
     return new Response(JSON.stringify(file, null, 2), { headers: { "content-type": "application/json", "content-disposition": 'attachment; filename="nebulux-sites-my-data.json"', "cache-control": "no-store" } });
   }
 
@@ -678,7 +715,7 @@ async function api(req, env, path) {
     body.package = "custom"; // every new website gets its own price (the old fixed plans stay only for older orders)
     // One website at a time: a new request only once the last one is finished or declined.
     const busy = await db.prepare("SELECT id FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled') LIMIT 1").bind(u.id).first();
-    if (busy) return json({ error: `You already have a website in the works (${busy.id}). You can request another one when it's finished.` }, 400);
+    if (busy) return json({ error: `You already have a website in the works (${busy.id}). You can request another one when it's finished and paid.` }, 400);
     const pkg = PACKAGES[body.package]; if (!pkg) return json({ error: "Pick a package." }, 400);
     const details = clip(body.details, 4000).trim();
     if (details.length < 20) return json({ error: "Tell us a bit more about the website you want (at least a sentence or two)." }, 400);
@@ -689,7 +726,7 @@ async function api(req, env, path) {
     // The insert itself checks there's no other website in the works, so two requests at once can't both get in.
     const made = await db.prepare("INSERT INTO orders (id, user_id, email, name, package, price, kind, details, pages, deadline, links, status, pay_link, note, created_at, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ? WHERE NOT EXISTS (SELECT 1 FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled'))")
       .bind(id, u.id, u.email, u.name, body.package, total, clip(body.kind, 80), details, "", clip(body.deadline, 40), clip(body.links, 600), "in review", now, now, u.id).run();
-    if (!made.meta || !made.meta.changes) return json({ error: "You already have a website in the works. You can request another one when it's finished." }, 400);
+    if (!made.meta || !made.meta.changes) return json({ error: "You already have a website in the works. You can request another one when it's finished and paid." }, 400);
     if (extras.length) await db.prepare("UPDATE orders SET addons = ? WHERE id = ?").bind(extras.join(","), id).run();
     // a new account's first website: the deal comes off the price the owner sets
     if (deal.ok) await db.prepare("UPDATE orders SET first_off = ? WHERE id = ?").bind(FIRST_OFF, id).run();
@@ -801,9 +838,9 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     ]);
     if (env.AIDB) await env.AIDB.prepare("UPDATE site_orders SET status = ? WHERE id = ?").bind(next, o.id).run().catch(() => {});
     await countHit(db, "@paid");
-    await mail(env, env.OWNER_EMAIL, `${o.id}: ${u.name} paid $${paid.toFixed(2)}`, `${u.name} (${u.email}) paid $${paid.toFixed(2)} (${bill.label}) for ${o.id} by card.\n\n${bill.due === "deposit" ? "It's now set to \"building\". Time to start making it!" : left > 0 ? `$${left.toFixed(2)} is still left to pay.` : "It's fully paid and now complete, so it now shows in their Monitor tab. Add their live website address on the admin page so Monitor can check it."}\n\n${SITE}/admin.html`);
+    await mail(env, env.OWNER_EMAIL, `${o.id}: ${u.name} paid $${paid.toFixed(2)}`, `${u.name} (${u.email}) paid $${paid.toFixed(2)} (${bill.label}) for ${o.id} by card.\n\n${bill.due === "deposit" ? "It's now set to \"building\". Time to start making it!" : left > 0 ? `$${left.toFixed(2)} is still left to pay.${paysWeekly(o) ? " They already have their website (weekly plan)." : ""}` : "It's fully paid and now complete, so it now shows in their Monitor tab. Add their live website address on the admin page so Monitor can check it."}\n\n${SITE}/admin.html`);
     if (next === "complete" && !o.github && !o.zip_url) await mail(env, env.OWNER_EMAIL, `${o.id} is paid but has no ZIP!`, `${u.name} (${u.email}) paid in full for ${o.id}, but there's no GitHub repo or ZIP link for it, so they can't download their website. Add it now on the admin page:\n\n${SITE}/admin.html`);
-    await mail(env, u.email, `Payment received for ${o.id}`, `Hi ${u.name || "there"},\n\nWe got your payment of $${paid.toFixed(2)} (${bill.label}). Thank you!\n\n${bill.due === "deposit" ? "We're starting on your website now. You can watch the live preview on your account page." : left > 0 ? `$${left.toFixed(2)} is left to pay.` : "Your website is fully paid. Download it from your account page."}\n\n${SITE}/account.html\n\nNebulux Sites`);
+    await mail(env, u.email, `Payment received for ${o.id}`, `Hi ${u.name || "there"},\n\nWe got your payment of $${paid.toFixed(2)} (${bill.label}). Thank you!\n\n${bill.due === "deposit" ? "We're starting on your website now. You can watch the live preview on your account page." : left > 0 ? `$${left.toFixed(2)} is left to pay.${paysWeekly(o) ? ` Your next weekly payment is ${usd(instFor({ ...o, paid_total: total })[0])}, next week.` : ""}` : "Your website is fully paid. Download it from your account page."}\n\n${SITE}/account.html\n\nNebulux Sites`);
     if (next === "complete") await deliverZip(env, db, o.id);
     return json({ ok: true, status: next, left });
   }
@@ -830,19 +867,26 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
       await db.prepare("UPDATE promos SET uses = MAX(0, uses - 1) WHERE code = ?").bind(code).run(); // give the use back
       return json({ error: "This order already has a promo code." }, 400);
     }
-    // Nothing left to pay (like a 100% code): skip the payment step.
-    if (price <= (o.paid_total || 0) && ["awaiting deposit", "awaiting payment"].includes(o.status)) await db.prepare("UPDATE orders SET status = ? WHERE id = ?").bind(o.status === "awaiting deposit" ? "building" : "complete", o.id).run();
+    // Nothing left to pay (like a 100% code): skip the payment step, and send the ZIP if the website is finished.
+    if (price <= (o.paid_total || 0) && ["awaiting deposit", "awaiting payment"].includes(o.status)) {
+      const next = o.status === "awaiting deposit" ? "building" : "complete";
+      await db.prepare("UPDATE orders SET status = ? WHERE id = ?").bind(next, o.id).run();
+      if (env.AIDB) await env.AIDB.prepare("UPDATE site_orders SET status = ? WHERE id = ?").bind(next, o.id).run().catch(() => {});
+      await mail(env, env.OWNER_EMAIL, `${o.id}: promo code ${code} covered the rest`, `${u.name} (${u.email}) used the promo code ${code} (${p.percent}% off) on ${o.id}, so there's nothing left to pay. It's now set to "${next}"${next === "building" ? ": time to start making it." : "."}\n\n${SITE}/admin.html`).catch(() => {});
+      if (next === "complete") await deliverZip(env, db, o.id, { intro: "Your promo code covered the rest of the price, so your website is fully paid.", subject: "Your website is all yours" });
+    }
     return json({ ok: true, percent: p.percent, price });
   }
 
   if (path === "/api/paid" && req.method === "POST") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
+    if (!PAYMENTS_ON) return json({ error: PAYMENTS_OFF }, 503);
     if (!(await allow("paid:" + u.id, 10, 3600))) return json({ error: "Please wait a bit." }, 429);
-    const o = await db.prepare("SELECT id, status, price FROM orders WHERE id = ? AND user_id = ?").bind(clip(body.id, 20), u.id).first();
+    const o = await db.prepare("SELECT id, status, price, plan, package, paid_total FROM orders WHERE id = ? AND user_id = ?").bind(clip(body.id, 20), u.id).first();
     if (!o || !["awaiting deposit", "awaiting payment"].includes(o.status)) return json({ error: "Nothing to pay right now." }, 400);
     await db.prepare("UPDATE orders SET claimed = ?, updated_at = ? WHERE id = ?").bind(o.status, new Date().toISOString(), o.id).run();
-    const what = o.status === "awaiting deposit" ? "the $5 request fee" : "the rest of the price";
-    await mail(env, env.OWNER_EMAIL, `${o.id}: ${u.name} paid ${what}`, `${u.name} (${u.email}) says they paid ${what} for ${o.id}.\n\nCheck your payments, then update the order: ${SITE}/admin.html\n${o.status === "awaiting deposit" ? '(Set it to "building" and start making it.)' : '(Set it to "complete".)'}`);
+    const week = o.status === "awaiting payment" && paysWeekly(o), what = o.status === "awaiting deposit" ? "the $5 request fee" : week ? billFor(o).label : "the rest of the price";
+    await mail(env, env.OWNER_EMAIL, `${o.id}: ${u.name} paid ${what}`, `${u.name} (${u.email}) says they paid ${what} for ${o.id}.\n\nCheck your payments, then update the order: ${SITE}/admin.html\n${o.status === "awaiting deposit" ? '(Set it to "building" and start making it.)' : week ? '(Weekly plan: they already have their website. Set it to "complete" once the full price is paid.)' : '(Set it to "complete".)'}`);
     return json({ ok: true });
   }
   // The live preview of a website being built (HTML the owner pasted on the admin page).
@@ -868,11 +912,11 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     if (!o || !o.preview_html) return new Response("No preview yet.", { status: 404 });
     return new Response(o.preview_html, { headers: { "content-type": "text/html; charset=utf-8", ...safe } });
   }
-  // The finished website as a ZIP, straight from its GitHub repo (only once it's complete).
+  // The finished website as a ZIP (canHaveZip: weekly plans from the day it's finished, one payment once it's paid).
   if (path.startsWith("/api/zip/")) {
     const u = await currentUser(env, req); if (!u) return new Response("Please log in.", { status: 401 });
-    const o = await db.prepare("SELECT id, github, zip_url, zip_saved_at, status, kind FROM orders WHERE id = ? AND user_id = ?").bind(clip(path.slice(9), 20), u.id).first();
-    if (!o || o.status !== "complete" || (!o.github && !o.zip_url && !o.zip_saved_at)) return new Response("Your website isn't ready to download yet.", { status: 404 });
+    const o = await db.prepare("SELECT id, github, zip_url, zip_saved_at, zip_mailed, plan, status, kind FROM orders WHERE id = ? AND user_id = ?").bind(clip(path.slice(9), 20), u.id).first();
+    if (!canHaveZip(o) || (!o.github && !o.zip_url && !o.zip_saved_at)) return new Response("Your website isn't ready to download yet.", { status: 404 });
     let bytes = o.zip_saved_at ? await loadZip(db, o.id) : null;
     if (!bytes) { const got = await saveZip(env, db, o); bytes = got && got.bytes; }
     if (!bytes) return new Response("Couldn't get your website right now. Try again in a minute.", { status: 502 });
@@ -922,7 +966,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
   }
   if (path === "/api/upgrade" && req.method === "POST") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
-    const o = await db.prepare("SELECT id, kind FROM orders WHERE id = ? AND user_id = ? AND status = 'complete'").bind(clip(body.id, 20), u.id).first();
+    const o = await db.prepare("SELECT id, kind FROM orders WHERE id = ? AND user_id = ? AND " + ZIP_SQL).bind(clip(body.id, 20), u.id).first();
     if (!o) return json({ error: "You can ask for updates once your website is finished." }, 400);
     const text = clip(String(body.text || "").trim(), 2000);
     if (text.length < 10) return json({ error: "Tell us what you'd like changed (a sentence or two)." }, 400);
@@ -980,7 +1024,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     // Same rule as other requests: one website in the works at a time (checked by the insert itself).
     const made = await db.prepare("INSERT INTO orders (id, user_id, email, name, package, price, kind, details, pages, deadline, links, status, pay_link, note, created_at, updated_at) SELECT ?, ?, ?, ?, 'readymade', ?, ?, ?, '', '', ?, 'in review', '', '', ?, ? WHERE NOT EXISTS (SELECT 1 FROM orders WHERE user_id = ? AND status NOT IN ('complete', 'cancelled'))")
       .bind(id, u.id, u.email, u.name, total, clip("Ready-made: " + l.title, 80), details, l.demo || "", now, now, u.id).run();
-    if (!made.meta || !made.meta.changes) return json({ error: "You already have a website in the works. You can request another one when it's finished." }, 400);
+    if (!made.meta || !made.meta.changes) return json({ error: "You already have a website in the works. You can request another one when it's finished and paid." }, 400);
     if (note) await db.prepare("UPDATE orders SET wish = ? WHERE id = ?").bind(note, id).run();
     await logAct(env, req, "request", u, `${id} · Ready-made: ${l.title} · $${total}`);
     await mail(env, env.OWNER_EMAIL, `New request ${id}: ready-made ${l.title}`, `${u.name} (${u.email}) wants to buy the ready-made website "${l.title}" for $${total} total.\n\n${details}${note ? "\n\nThey said: " + note : ""}\n\nAccept it on the admin page: ${SITE}/admin.html (press Accept).`);
@@ -1003,8 +1047,8 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
     const o = { price: total }, pp = PAY_PLANS[plan], how = !yes ? "" : pp.weeks > 1 ? ` over ${pp.weeks} weeks: $5 to start, then ${payWords(weeklyPays(total, pp.weeks))} once it's finished` : " in one payment";
     if (env.AIDB) await env.AIDB.prepare(yes ? "UPDATE site_orders SET status = 'awaiting deposit' WHERE id = ?" : "DELETE FROM site_orders WHERE id = ?").bind(id).run().catch(() => {});
     await logAct(env, req, yes ? "price accepted" : "price declined", u, `${id} · $${o ? o.price : 0}`);
-    await mail(env, env.OWNER_EMAIL, `${u.name} ${yes ? "accepted" : "said no to"} the price for ${id}`, yes ? `${u.name} (${u.email}) accepted $${o.price} for ${id}, paying${how} (${yes ? pp.priority.toLowerCase() : ""}). They've been asked for the $5 starting fee; you can start once it's paid.` : `${u.name} (${u.email}) didn't accept the price of $${o ? o.price : 0} for ${id}. The request was closed and nothing was charged.`).catch(() => {});
-    if (yes) await mail(env, u.email, "Thanks! Pay $5 and we start building", `Hi ${u.name || "there"},\n\nThanks for accepting your price of $${o.price}, paid${how}. Pay your $5 starting fee (it comes off the price) and we start building.\n\nPay here: ${SITE}/billing.html?id=${encodeURIComponent(id)}\n\nNebulux Sites`).catch(() => {});
+    await mail(env, env.OWNER_EMAIL, `${u.name} ${yes ? "accepted" : "said no to"} the price for ${id}`, yes ? `${u.name} (${u.email}) accepted $${o.price} for ${id}, paying${how} (${yes ? pp.priority.toLowerCase() : ""}). ${PAYMENTS_ON ? "They've been asked for the $5 starting fee; you can start once it's paid." : "Payments are off, so they haven't been asked for the $5 starting fee."}` : `${u.name} (${u.email}) didn't accept the price of $${o ? o.price : 0} for ${id}. The request was closed and nothing was charged.`).catch(() => {});
+    if (yes) await mail(env, u.email, PAYMENTS_ON ? "Thanks! Pay $5 and we start building" : "Thanks for accepting your price", `Hi ${u.name || "there"},\n\nThanks for accepting your price of $${o.price}, paid${how}.${pp.weeks > 1 ? " You get your website as soon as it's finished, and the weekly payments go on until the full price is paid." : ""} We start building once your $5 starting fee is paid (it comes off the price).\n\n${payPart(id, "You can pay it on the Billing page.")}\n\nNebulux Sites`).catch(() => {});
     return json({ ok: true, status: yes ? "awaiting deposit" : "cancelled" });
   }
   if (path === "/api/order/remove" && req.method === "POST") {
@@ -1017,14 +1061,14 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
   }
   if (path === "/api/orders") {
     const u = await currentUser(env, req); if (!u) return json({ error: "Please log in first." }, 401);
-    const r = await db.prepare("SELECT (SELECT COUNT(*) FROM messages m WHERE m.order_id = orders.id AND m.sender != 'customer') AS team_msgs, (SELECT COUNT(*) FROM photos p WHERE p.order_id = orders.id) AS photos, id, package, plan, first_off, price, kind, details, pages, deadline, status, claimed, paid_total, addons, wish, pay_link, note, progress, preview_url, (length(preview_html) > 0 OR length(github) > 0) AS has_preview, CASE WHEN status != 'complete' THEN '' WHEN zip_saved_at > 0 OR zip_url != '' OR github != '' THEN '/api/zip/' || id ELSE '' END AS zip_url, updates, created_at, updated_at FROM orders WHERE user_id = ? AND user_hidden = 0 ORDER BY created_at DESC").bind(u.id).all();
+    const r = await db.prepare("SELECT (SELECT COUNT(*) FROM messages m WHERE m.order_id = orders.id AND m.sender != 'customer') AS team_msgs, (SELECT COUNT(*) FROM photos p WHERE p.order_id = orders.id) AS photos, id, package, plan, first_off, price, kind, details, pages, deadline, status, claimed, paid_total, addons, wish, pay_link, note, progress, preview_url, (length(preview_html) > 0 OR length(github) > 0) AS has_preview, CASE WHEN NOT " + ZIP_SQL + " THEN '' WHEN zip_saved_at > 0 OR zip_url != '' OR github != '' THEN '/api/zip/' || id ELSE '' END AS zip_url, updates, created_at, updated_at FROM orders WHERE user_id = ? AND user_hidden = 0 ORDER BY created_at DESC").bind(u.id).all();
     const orders = r.results || [];
     const deal = await firstDeal(db, u.id), first = deal.ok;
-    for (const o of orders) { if (o.has_preview) o.preview_key = await previewKey(env, o.id); o.stage = stageOf(o); if (o.status === "awaiting approval") o.plans = planTotals(o.price, o.first_off); }
-    // Every website they bought, even ones removed from the dashboard: the ZIP stays downloadable for good.
-    const dl = await db.prepare("SELECT id, kind, zip_size, zip_saved_at, updated_at FROM orders WHERE user_id = ? AND status = 'complete' AND (zip_saved_at > 0 OR zip_url != '' OR github != '') ORDER BY updated_at DESC").bind(u.id).all();
+    for (const o of orders) { if (o.has_preview) o.preview_key = await previewKey(env, o.id); o.stage = stageOf(o); o.due_now = billFor(o).amount; if (o.status === "awaiting approval") o.plans = planTotals(o.price, o.first_off); }
+    // Every website they got, even ones removed from the dashboard: the ZIP stays downloadable until they delete their account.
+    const dl = await db.prepare("SELECT id, kind, zip_size, zip_saved_at, updated_at FROM orders WHERE user_id = ? AND " + ZIP_SQL + " AND (zip_saved_at > 0 OR zip_url != '' OR github != '') ORDER BY updated_at DESC").bind(u.id).all();
     const downloads = (dl.results || []).map((d) => ({ id: d.id, kind: d.kind, size: d.zip_size || 0, url: "/api/zip/" + d.id }));
-    return json({ orders, downloads, first, firstEnds: deal.ends, firstOff: FIRST_OFF, stages: STAGES });
+    return json({ orders, downloads, first, firstEnds: deal.ends, firstOff: FIRST_OFF, stages: STAGES, payments: PAYMENTS_ON });
   }
 
   // ---- admin (the owner, with the ADMIN_KEY secret) ----
@@ -1147,13 +1191,19 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
       return json({ promos: r.results || [] });
     }
     if (path === "/api/admin/order" && req.method === "POST") {
-      const status = STATUSES.includes(body.status) ? body.status : null;
+      let status = STATUSES.includes(body.status) ? body.status : null;
       // Once a customer has paid anything, the order can't be cancelled.
       if (status === "cancelled") { const p = await db.prepare("SELECT paid_total FROM orders WHERE id = ?").bind(clip(body.id, 20)).first(); if (p && (p.paid_total || 0) > 0) return json({ error: "This customer already paid, so the order can't be cancelled." }, 400); }
       if (status === "awaiting payment" || status === "complete") {
         const cur = await db.prepare("SELECT github, zip_url FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
         const hasZip = (cur && (cur.github || cur.zip_url)) || ghRepo(body.github || "") || /^https:\/\//.test(String(body.zip_url || "").trim());
-        if (!hasZip) return json({ error: "Connect the website's GitHub repo (or add a ZIP link) first, so the customer can download it after paying." }, 400);
+        if (!hasZip) return json({ error: "Connect the website's GitHub repo (or add a ZIP link) first, so the customer can download it." }, 400);
+      }
+      // Finished with nothing left to pay (like a 100% promo code): there's no payment to wait for.
+      if (status === "awaiting payment") {
+        const c = await db.prepare("SELECT price, paid_total, promo FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
+        const p = Number.isFinite(+body.price) && body.price !== "" && body.price != null ? Math.round(+body.price) : (c && c.price) || 0;
+        if (c && (p > 0 || c.promo) && (c.paid_total || 0) >= p) status = "complete";
       }
       let quoted = 0;
       if (status === "awaiting deposit") {
@@ -1184,7 +1234,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
       if (before && before.status === "complete" && !before.github && !before.zip_url && (zip || ghRepo(body.github || ""))) await deliverZip(env, db, clip(body.id, 20), { intro: "Your ZIP file is ready." });
       const prev = String(body.preview_url || "").trim();
       if (prev && !/^https:\/\//.test(prev)) return json({ error: "A preview link has to start with https://" }, 400);
-      const old = await db.prepare("SELECT note, updates, status, email, name FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
+      const old = await db.prepare("SELECT note, updates, status, email, name, paid_total FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
       let ups = []; try { ups = JSON.parse(old?.updates || "[]"); } catch {}
       const note = clip(body.note, 1000);
       if (note && note !== old?.note) ups = [{ at: new Date().toISOString(), text: note }, ...ups].slice(0, 30);
@@ -1193,7 +1243,7 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
         .bind(quoted ? "awaiting approval" : status, clip(link, 500), note, Number.isFinite(+body.price) && body.price !== "" ? Math.round(+body.price) : null, pct, clip(prev, 500), typeof body.preview_html === "string" ? clip(body.preview_html, 900000) : null, JSON.stringify(ups), new Date().toISOString(), clip(body.id, 20)).run();
       if (status && env.AIDB) await env.AIDB.prepare("UPDATE site_orders SET status = ? WHERE id = ?").bind(status, clip(body.id, 20)).run().catch(() => {});
       if (quoted && old) {
-        await mail(env, old.email, "Your custom website price is ready", `Hi ${old.name || "there"},\n\nWe read your request and your price is $${quoted}, with everything you asked for and your add-ons included.\n\nOn your account page, pick how you want to pay: all at once (top priority), over 3 weeks or over 5 weeks (a little more, never more than $50 extra), and press Accept. Then you pay the $5 starting fee (it comes off the price) and we start building right away. If it's not for you, press No thanks and you owe nothing.\n\nSee it here: ${SITE}/account.html\n\nNebulux Sites`);
+        await mail(env, old.email, "Your custom website price is ready", `Hi ${old.name || "there"},\n\nWe read your request and your price is $${quoted}, with everything you asked for and your add-ons included.\n\nOn your account page, pick how you want to pay: all at once (top priority), over 3 weeks or over 5 weeks (a little more, never more than $50 extra), and press Accept. On a weekly plan you get your website as soon as it's finished and go on paying each week until the full price is paid. ${PAYMENTS_ON ? "Then you pay the $5 starting fee (it comes off the price) and we start building right away." : "We start building once your $5 starting fee is paid (it comes off the price). " + NO_PAY_YET} If it's not for you, press No thanks and you owe nothing.\n\nSee it here: ${SITE}/account.html\n\nNebulux Sites`);
         if (env.AIDB) await env.AIDB.prepare("UPDATE site_orders SET status = 'awaiting approval', price = ? WHERE id = ?").bind(quoted, clip(body.id, 20)).run().catch(() => {});
         return json({ ok: true, sent: "price" });
       }
@@ -1206,13 +1256,22 @@ Accept it on the admin page: ${SITE}/admin.html (press Accept).`);
 See your order: ${SITE}/account.html
 
 Nebulux Sites`;
-        if (status === "awaiting deposit") await mail(env, old.email, "Your website request was accepted!", hi + "Good news: we accepted your website request! To continue, pay your $5 starting fee on the Billing page (it comes off your price). Then we start building." + "\n\nPay here: " + SITE + "/billing.html?id=" + encodeURIComponent(clip(body.id, 20)) + see);
+        if (status === "awaiting deposit") await mail(env, old.email, "Your website request was accepted!", hi + "Good news: we accepted your website request! We start building once your $5 starting fee is paid (it comes off your price).\n\n" + payPart(clip(body.id, 20), "You can pay it on the Billing page.") + see);
         if (status === "cancelled" && old.status === "in review") await mail(env, old.email, "About your website request", hi + "Thanks for your request. Sorry, we can't take this one on right now, so we declined it. You weren't charged anything. You're welcome to send a different request any time." + see);
         if (status === "cancelled" && old.status !== "in review") await mail(env, old.email, "Your website order was cancelled", hi + "We're sorry, but we had to cancel your website order. If you paid anything, we'll refund it. Reply to this email if you have any questions." + see);
         if (status === "cancelled" && env.AIDB) await env.AIDB.prepare("DELETE FROM site_orders WHERE id = ?").bind(clip(body.id, 20)).run().catch(() => {});
-        if (status === "building") await mail(env, old.email, "We started building your website", hi + "We got your payment and started building your website. You can watch the progress and a live preview on your account page." + see);
-        if (status === "awaiting payment") await mail(env, old.email, "Your website is finished!", hi + "Your website is finished! Take a look at the preview, then pay the rest on the Billing page to get it." + "\n\nPay here: " + SITE + "/billing.html?id=" + encodeURIComponent(clip(body.id, 20)) + see);
-        if (status === "complete") await deliverZip(env, db, clip(body.id, 20), { intro: "We got your payment. Thank you! Your website is complete.", subject: "Thank you! Your website is all yours" });
+        if (status === "building") await mail(env, old.email, "We started building your website", hi + (old.paid_total > 0 ? "We got your payment and started" : "We started") + " building your website. You can watch the progress and a live preview on your account page." + see);
+        if (status === "awaiting payment") {
+          const o = await db.prepare("SELECT * FROM orders WHERE id = ?").bind(clip(body.id, 20)).first();
+          // A weekly plan: the website goes out now, and the weekly payments start.
+          if (paysWeekly(o)) await deliverZip(env, db, o.id, { intro: "Your website is finished, and you can use it from today!", subject: "Your website is finished! Here it is", after: weeklyPart(o) });
+          else await mail(env, old.email, "Your website is finished!", hi + "Your website is finished! Take a look at the preview on your account page. You get the ZIP file, on your dashboard and by email, as soon as the rest of the price is paid.\n\n" + payPart(o.id, "You can pay the rest on the Billing page.") + see);
+        }
+        if (status === "complete") {
+          const r = await deliverZip(env, db, clip(body.id, 20), { intro: old.paid_total > 0 ? "We got your payment. Thank you! Your website is complete." : "Your website is complete.", subject: "Thank you! Your website is all yours" });
+          // They already have the ZIP (a weekly plan): just say it's paid.
+          if (r.already) await mail(env, old.email, "Your website is fully paid", hi + "Your website is fully paid. Thank you! It's all yours now, and its ZIP file stays on your dashboard, so you can download it again any time." + see);
+        }
       }
       return json({ ok: true });
     }

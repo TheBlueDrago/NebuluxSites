@@ -2,7 +2,7 @@
 // banned_emails list can't sign up, log in, check a code, reset its password or use Google sign-in, and a session
 // it already had stops working. In-memory SQLite stands in for D1. Run: node scripts/test-ban.mjs
 import { DatabaseSync } from "node:sqlite";
-import worker from "../src/worker.js";
+import worker, { BAN_DAYS } from "../src/worker.js";
 
 let failed = 0;
 const assert = (c, m) => { if (!c) { failed++; console.error("FAIL", m); } else console.log("ok", m); };
@@ -37,7 +37,7 @@ const me = () => worker.fetch(new Request("https://nebuluxsites.example/api/me",
 let r = await me();
 const before = r.status === 200 && !!((await r.json()).user || {}).id ? 200 : r.status;
 // the ban (what the owner's list gets)
-sql.exec("CREATE TABLE banned_emails (email TEXT PRIMARY KEY, at INTEGER NOT NULL)");
+sql.exec("CREATE TABLE IF NOT EXISTS banned_emails (email TEXT PRIMARY KEY, at INTEGER NOT NULL)");
 sql.prepare("INSERT INTO banned_emails VALUES ('banned@example.com', ?)").run(Date.now());
 r = await me();
 const meBody = await r.json().catch(() => ({}));
@@ -54,6 +54,20 @@ assert(sent.length === 0, "Forgot password sends it nothing either (the answer l
 // someone else is unaffected
 r = await post("/api/signup", { email: "fine@example.com", password: "Violet-Harbor-58", name: "F" });
 assert(r.status === 200 && (await r.json()).needCode === true && sent.length === 1, "other emails sign up as usual");
+// a ban lasts 12 months (the Privacy Policy says so), then that email can sign up again
+sql.prepare("UPDATE banned_emails SET at = ?").run(Date.now() - (BAN_DAYS - 1) * 86400000);
+r = await post("/api/signup", { email: "banned@example.com", password: "Violet-Harbor-58", name: "B" });
+assert(BAN_DAYS === 365 && r.status === 403, "a day before 12 months, the ban still counts");
+sql.prepare("UPDATE banned_emails SET at = ?").run(Date.now() - (BAN_DAYS + 1) * 86400000);
+r = await me();
+assert(!!((await r.json()).user || {}).id, "after 12 months it has ended");
+{
+  // a fresh copy of the server deletes bans that are over, and keeps the others
+  sql.prepare("INSERT INTO banned_emails VALUES ('new@example.com', ?)").run(Date.now());
+  const again = (await import("../src/worker.js?fresh")).default;
+  await again.fetch(new Request("https://nebuluxsites.example/api/me"), env);
+  assert(sql.prepare("SELECT group_concat(email) AS e FROM banned_emails").get().e === "new@example.com", "and the email is deleted from the list, while newer bans stay");
+}
 // no list yet: nobody is banned and nothing breaks
 sql.exec("DROP TABLE banned_emails");
 r = await post("/api/signup", { email: "other@example.com", password: "Violet-Harbor-58", name: "O" });

@@ -1,10 +1,11 @@
 // Offline test of finished websites' ZIP files (src/worker.js, owner 2026-12-21): once a website is bought,
 // its ZIP is saved, emailed to the customer and stays on their dashboard for good, even if the GitHub repo
-// or ZIP link changes or goes away, or the website is removed from the dashboard. In-memory SQLite database
+// or ZIP link changes or goes away, or the website is removed from the dashboard. Weekly plans (owner
+// 2026-12-23) get it the day the website is finished and go on paying. In-memory SQLite database
 // with GitHub and email faked; nothing real is touched. Run: node scripts/test-zip.mjs
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import worker, { ZIP_PART, ZIP_MAIL_MAX } from "../src/worker.js";
+import worker, { ZIP_PART, ZIP_MAIL_MAX, canHaveZip, paysWeekly, stageOf, setPaymentsForTests } from "../src/worker.js";
 
 let failed = 0;
 const assert = (c, m) => { if (!c) { failed++; console.error("FAIL", m); } else console.log("ok", m); };
@@ -63,7 +64,7 @@ mails = [];
 assert(s === 200 && row("NS1").zip_saved_at > 0 && row("NS1").zip_size === 5000 && parts("NS1") === 1, "marking it complete saves a copy of the ZIP");
 let m = mails.find((x) => x.to[0] === "ann@known.com");
 assert(m && /all yours/.test(m.subject) && same(attachment(m), repo["ann/bakery"]) && m.attachments[0].filename === "bakery-website-ns1.zip", "the customer gets one email with the ZIP attached");
-assert(m && /stays on your dashboard for good/.test(m.text) && m.text.includes(HOST + "/account.html") && mails.filter((x) => x.to[0] === "ann@known.com").length === 1, "the email says it stays on the dashboard, with the link (and no second email)");
+assert(m && /stays on your dashboard, so you can download it again any time/.test(m.text) && m.text.includes(HOST + "/account.html") && mails.filter((x) => x.to[0] === "ann@known.com").length === 1, "the email says it stays on the dashboard, with the link (and no second email)");
 assert(row("NS1").zip_mailed === 1, "it's marked as sent");
 
 // ---- the dashboard: download it, as often as they like ----
@@ -141,9 +142,89 @@ mails = [];
 [s, d] = await admin("/api/admin/order", { id: "NS5", github: "ann/late" });
 assert(same(attachment(mails.find((x) => x.to[0] === "ann@known.com")), repo["ann/late"]) && row("NS5").zip_saved_at > 0, "adding the repo later sends the ZIP right away");
 
-// ---- the customer's own account deletion takes the saved ZIPs with it ----
+// ---- a 3 or 5-week plan: the website goes out the day it's finished, and the weekly payments go on ----
+{
+  const weekly = (id, status, extra = {}) => order(id, status, { price: 300, paid_total: 5, plan: "weeks5", ...extra });
+  assert(paysWeekly({ plan: "weeks3" }) && paysWeekly({ plan: "weeks5" }) && !paysWeekly({ plan: "onetime" }) && !paysWeekly({}) && !paysWeekly(null), "only the 3 and 5-week plans are paid weekly");
+  assert(canHaveZip({ plan: "weeks3", status: "awaiting payment" }) && !canHaveZip({ plan: "weeks3", status: "building" }) && !canHaveZip({ plan: "onetime", status: "awaiting payment" }) && canHaveZip({ plan: "onetime", status: "complete" }) && !canHaveZip({ plan: "weeks3", status: "cancelled", zip_mailed: 1 }), "who gets the ZIP: weekly from the day it's finished, one payment once it's paid, a cancelled order never");
+  assert(stageOf({ plan: "weeks5", status: "awaiting payment" }) === 4 && stageOf({ plan: "onetime", status: "awaiting payment" }) === 3, "a weekly plan's finished website counts as Delivered");
+  repo["ann/week"] = fakeZip(4000, 6);
+  weekly("NW1", "building", { github: "ann/week" });
+  assert((await download("NW1")).status === 404, "weekly: nothing to download while it's being built");
+  mails = [];
+  [s, d] = await admin("/api/admin/order", { id: "NW1", status: "awaiting payment" });
+  let mine = mails.filter((x) => x.to[0] === "ann@known.com"), wm = mine[0];
+  assert(s === 200 && mine.length === 1 && /finished/.test(wm.subject) && same(attachment(wm), repo["ann/week"]), "weekly: when it's finished, the customer gets one email with the ZIP attached");
+  assert(/one each week, until the full price of \$300 is paid/.test(wm.text) && /Payments are turned off for now, so there's nothing to pay yet/.test(wm.text) && !/billing\.html/.test(wm.text), "weekly, while payments are off: it says the payments go on until the price is paid, and doesn't link to a payment");
+  assert(!/after (you|it's) (pay|paid)|pay the rest.*to get/i.test(wm.text), "weekly: the email never says the website is held until it's paid");
+  z = await download("NW1");
+  assert(z.status === 200 && same(z.bytes, repo["ann/week"]) && row("NW1").status === "awaiting payment", "weekly: it downloads from the dashboard before it's fully paid");
+  [s, d] = await call("/api/orders");
+  const o1 = d.orders.find((o) => o.id === "NW1");
+  assert(o1.zip_url === "/api/zip/NW1" && o1.stage === 4 && o1.due_now === 59 && d.payments === false && d.downloads.some((x) => x.id === "NW1"), "weekly: the dashboard has the download, and only this week's $59 is due, not the whole rest");
+  assert((await download("NW1", "bo-token")).status === 404, "weekly: someone else still can't download it");
+  // they can't remove it from the dashboard (or delete the account) while it's still being paid for
+  await call("/api/order/remove", { id: "NW1" });
+  assert(row("NW1").user_hidden === 0, "weekly: it stays on the dashboard until it's paid");
+  [s, d] = await call("/api/account/delete", { email: "ann@known.com" });
+  assert(s === 400 && /\$295 is still left to pay/.test(d.error) && /support@nebuluxai\.com/.test(d.error), "weekly: the account can't be deleted while money is owed, and it says how much (" + d.error + ")");
+  // update requests and reviews work from the day they have it
+  [s, d] = await call("/api/upgrade", { id: "NW1", text: "Please change the opening hours on the home page." });
+  assert(s === 200, "weekly: they can ask for updates from the day they have it");
+  [s, d] = await call("/api/review", { id: "NW1", stars: 5, text: "Quick and friendly, thank you!" });
+  assert(s === 200, "weekly: and review it");
+  // the owner can send it again, and moving it back to building for a change never takes it away
+  repo["ann/week"] = fakeZip(4100, 7); mails = [];
+  [s, d] = await admin("/api/admin/zip", { id: "NW1" });
+  assert(s === 200 && d.ok && row("NW1").zip_size === 4100, "weekly: Send ZIP again works before it's fully paid");
+  await admin("/api/admin/order", { id: "NW1", status: "building" });
+  assert((await download("NW1")).status === 200, "weekly: a website that was delivered stays downloadable while we change it");
+  await admin("/api/admin/order", { id: "NW1", status: "awaiting payment" });
+  // the last payment: it's complete, and the ZIP isn't emailed a second time
+  db.raw.prepare("UPDATE orders SET paid_total = 300 WHERE id = 'NW1'").run(); mails = [];
+  [s, d] = await admin("/api/admin/order", { id: "NW1", status: "complete" });
+  mine = mails.filter((x) => x.to[0] === "ann@known.com");
+  assert(mine.length === 1 && /fully paid/.test(mine[0].subject) && !mine[0].attachments, "weekly: once it's all paid they're told so, without a second ZIP email");
+  // payments open: the email asks for this week's payment, with the Billing page
+  setPaymentsForTests(true); mails = [];
+  weekly("NW2", "building", { github: "ann/week", plan: "weeks3", price: 110 });
+  await admin("/api/admin/order", { id: "NW2", status: "awaiting payment" });
+  wm = mails.find((x) => x.to[0] === "ann@known.com");
+  assert(/This week's payment is \$35, and \$70 is left after it/.test(wm.text) && wm.text.includes("/billing.html?id=NW2") && attachment(wm), "once payments open: the ZIP and this week's payment are in the same email");
+  setPaymentsForTests(false);
+  // one payment: finished isn't paid yet, so there's no ZIP, and the email says when it comes
+  order("NO1", "building", { github: "ann/week", plan: "onetime", paid_total: 5 }); mails = [];
+  await admin("/api/admin/order", { id: "NO1", status: "awaiting payment" });
+  wm = mails.find((x) => x.to[0] === "ann@known.com");
+  assert(!wm.attachments && /as soon as the rest of the price is paid/.test(wm.text) && !/billing\.html/.test(wm.text) && (await download("NO1")).status === 404, "one payment: the ZIP comes once the rest is paid (and no payment link while payments are off)");
+  // a 100% promo code: nothing left to pay, so the finished website is sent
+  db.raw.prepare("INSERT INTO promos (code, percent, uses, max_uses, expires, active, created_at) VALUES ('FREE100', 100, 0, 0, 0, 1, 'x')").run(); mails = [];
+  [s, d] = await call("/api/promo", { id: "NO1", code: "free100" });
+  wm = mails.find((x) => x.to[0] === "ann@known.com");
+  assert(s === 200 && row("NO1").status === "complete" && wm && attachment(wm) && (await download("NO1")).status === 200, "a 100% promo code on a finished website completes it and sends the ZIP");
+  assert(mails.some((x) => x.to[0] === "owner@known.com" && /FREE100/.test(x.subject)), "and the owner is told");
+  // finished with nothing left to pay goes straight to complete
+  order("NO2", "building", { github: "ann/week", plan: "onetime", price: 5, paid_total: 5 }); mails = [];
+  await admin("/api/admin/order", { id: "NO2", status: "awaiting payment" });
+  assert(row("NO2").status === "complete" && attachment(mails.find((x) => x.to[0] === "ann@known.com")), "finished with nothing left to pay: it's complete right away, with the ZIP");
+  db.raw.prepare("UPDATE orders SET status = 'complete' WHERE id = 'NW2'").run();
+}
+
+// ---- the customer's own account deletion takes the saved ZIPs and everything about them with it ----
+await call("/api/messages", { id: "NW1", text: "A private question" });
+await call("/api/feedback", { kind: "bug", text: "Something about the page is off" });
+db.raw.prepare("INSERT INTO payments (ppid, order_id, user_id, amount, kind, created_at) VALUES ('cs_1', 'NW1', 'u1', 5, 'deposit', 'x')").run();
 [s, d] = await call("/api/account/delete", { email: "ann@known.com" });
 assert(s === 200 && db.raw.prepare("SELECT COUNT(*) AS n FROM zips").get().n === 0 && !row("NS1"), "deleting their account deletes their orders and saved ZIPs");
+{
+  const left = {};
+  for (const [t, q] of [["users", "id = 'u1'"], ["orders", "user_id = 'u1'"], ["messages", "1"], ["upgrades", "user_id = 'u1'"], ["reviews", "user_id = 'u1'"], ["feedback", "email = 'ann@known.com'"], ["sessions", "user_id = 'u1'"], ["activity", "user_id = 'u1' OR email = 'ann@known.com' OR name = 'Ann'"]]) {
+    const n = db.raw.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE ${q}`).get().n; if (n) left[t] = n;
+  }
+  assert(Object.keys(left).length === 0, "and their messages, update requests, reviews, feedback and activity" + (Object.keys(left).length ? " " + JSON.stringify(left) : ""));
+  assert(db.raw.prepare("SELECT COUNT(*) AS n FROM payments WHERE user_id = 'u1'").get().n === 1, "only what was paid is kept, for our records");
+  assert(db.raw.prepare("SELECT COUNT(*) AS n FROM activity WHERE kind = 'deleted'").get().n === 1, "the owner's activity list says an account was deleted, not whose");
+}
 
 if (failed) { console.error(failed + " failed"); process.exit(1); }
 console.log("\nall passed");
